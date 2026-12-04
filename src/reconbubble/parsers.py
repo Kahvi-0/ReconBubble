@@ -1,11 +1,12 @@
 from __future__ import annotations
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import re, json, mimetypes, subprocess, socket, ipaddress
+import re, json, mimetypes, subprocess, socket, ipaddress, base64, uuid
 from datetime import datetime
 from xml.etree import ElementTree as ET
 from sqlalchemy.orm import Session
 from sqlalchemy import select, text as sql_text
+from urllib.parse import urlparse
 from .models import (
     Artifact,
     Host,
@@ -22,6 +23,15 @@ from .models import (
     DocExtractedName,
     DocExtractedSoftware,
     SmbShare,
+    Note,
+    CloudItem,
+    ServiceFinding,
+    WebScreenshot,
+    WebParameter,
+    RawDnsRecord,
+    CodeRepository,
+    Technology,
+    IPRange,
 )
 from .nse import upsert_script_result
 from .workspace import sha256_file
@@ -1193,413 +1203,1091 @@ def import_smtp(session: Session, artifact: Artifact, path: Path) -> int:
     return count
 
 
+_SOCIAL_HOSTS = {
+    "twitter.com": "twitter",
+    "x.com": "twitter",
+    "instagram.com": "instagram",
+    "facebook.com": "facebook",
+    "linkedin.com": "linkedin",
+    "github.com": "github",
+    "gitlab.com": "gitlab",
+    "youtube.com": "youtube",
+    "tiktok.com": "tiktok",
+    "t.me": "telegram",
+}
+
+_REPO_HOSTS = {
+    "github.com": "github",
+    "gitlab.com": "gitlab",
+    "bitbucket.org": "bitbucket",
+}
+
+
 def import_bbot(session: Session, artifact: Artifact, path: Path) -> dict:
-    import json
-    from urllib.parse import urlparse
+    """Import BBOT NDJSON output (output.json) into all mapped categories.
 
-    subdomain_count = 0
-    host_count = 0
-    service_count = 0
-    url_count = 0
-    note_count = 0
-
-    source_name = artifact.filename
-
+    One upload populates subdomains, hosts, services, URLs, emails, users
+    (NameItem), social, cloud items/buckets, findings, notes, technologies,
+    web parameters, raw DNS records, repositories, IP ranges and
+    screenshots.  Events whose host cannot be resolved inline are queued and
+    batch-resolved with concurrent DNS after the first pass.
+    """
     content = path.read_text(encoding="utf-8", errors="ignore")
     lines = content.splitlines()
 
-    # Collect unresolved OPEN_TCP_PORT events for batch DNS resolution
-    unresolved_ports: list[dict] = []
+    counts = {
+        "subdomains": 0,
+        "hosts": 0,
+        "services": 0,
+        "urls": 0,
+        "emails": 0,
+        "users": 0,
+        "social": 0,
+        "cloud_items": 0,
+        "buckets": 0,
+        "findings": 0,
+        "notes": 0,
+        "technologies": 0,
+        "web_parameters": 0,
+        "dns_records": 0,
+        "repositories": 0,
+        "ip_ranges": 0,
+        "screenshots": 0,
+    }
+    conflicts: list[str] = []
+    pending: list[dict] = []
+    source_name = artifact.filename
 
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
+    def _conflict(msg: str) -> None:
+        if len(conflicts) < 20:
+            conflicts.append(msg)
 
+    def _is_ip(value: str) -> bool:
         try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+            ipaddress.ip_address((value or "").strip())
+            return True
+        except ValueError:
+            return False
 
-        event_type = data.get("type", "")
-        host = data.get("host", "")
-        netloc = data.get("netloc", "")
-        module = data.get("module", "")
-        scope_desc = data.get("scope_description", "")
-        tags = data.get("tags", [])
+    def _to_int(value) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
 
-        if event_type == "DNS_NAME":
-            fqdn = host.lower().rstrip(".") if host else ""
-            if fqdn and DOMAIN_RE.match(fqdn):
-                if not session.scalar(select(Subdomain).where(Subdomain.fqdn == fqdn)):
-                    sub = Subdomain(fqdn=fqdn, root_domain=root_domain_guess(fqdn))
-                    session.add(sub)
-                    session.flush()
-                    subdomain_count += 1
+    def _norm_severity(value) -> str:
+        v = str(value or "").strip().lower()
+        return v if v in ("critical", "high", "medium", "low", "info") else "info"
 
-                    resolved = data.get("resolved_hosts", [])
-                    for ip in resolved:
-                        if ip:
-                            h = session.scalar(select(Host).where(Host.ip == ip))
-                            if not h:
-                                h = Host(ip=ip)
-                                session.add(h)
-                                session.flush()
-                                host_count += 1
+    def _event_ip(data: dict) -> str:
+        """First resolvable IP for the event (resolved_hosts, else host)."""
+        for ip in data.get("resolved_hosts") or []:
+            ip = (ip or "").strip()
+            if _is_ip(ip):
+                return ip
+        host = (data.get("host") or "").strip().lower().rstrip(".")
+        return host if _is_ip(host) else ""
 
-                            exists = session.execute(
-                                sql_text(
-                                    "SELECT 1 FROM host_subdomains WHERE host_id = :hid AND subdomain_id = :sid"
-                                ),
-                                {"hid": h.id, "sid": sub.id},
-                            ).fetchone()
-                            if not exists:
-                                session.execute(
-                                    sql_text(
-                                        "INSERT INTO host_subdomains (host_id, subdomain_id) VALUES (:hid, :sid)"
-                                    ),
-                                    {"hid": h.id, "sid": sub.id},
-                                )
+    def _sub_upsert(fqdn: str) -> Subdomain:
+        sub = session.scalar(select(Subdomain).where(Subdomain.fqdn == fqdn))
+        if not sub:
+            sub = Subdomain(fqdn=fqdn, root_domain=root_domain_guess(fqdn))
+            session.add(sub)
+            session.flush()
+            counts["subdomains"] += 1
+        return sub
 
-        elif event_type == "OPEN_TCP_PORT":
-            port = data.get("port", 0)
-            if not port or not host:
-                continue
+    def _host_upsert(ip: str, hostname: str = "") -> Host:
+        h = session.scalar(select(Host).where(Host.ip == ip))
+        if not h:
+            h = Host(ip=ip, hostname=hostname)
+            session.add(h)
+            session.flush()
+            counts["hosts"] += 1
+        elif hostname and not h.hostname and hostname != ip:
+            h.hostname = hostname
+        return h
 
-            resolved_hosts = data.get("resolved_hosts", [])
-            ip = resolved_hosts[0] if resolved_hosts else None
+    def _link_host(h: Host, fqdn: str) -> None:
+        domain = hostname_as_domain(fqdn)
+        if domain:
+            link_host_domain(session, h.id, domain, commit=False)
 
-            if not ip:
-                unresolved_ports.append({
-                    "host": host,
-                    "port": port,
-                    "module": module,
-                    "scope_desc": scope_desc,
-                })
-                continue
+    def _svc_upsert(h: Host, port: int, proto: str, meta: dict) -> Service:
+        svc = session.scalar(
+            select(Service).where(
+                Service.host_id == h.id,
+                Service.port == port,
+                Service.proto == proto,
+            )
+        )
+        if not svc:
+            svc = Service(
+                host_id=h.id,
+                port=port,
+                proto=proto,
+                state="open",
+                service_name=str(meta.get("svc_name") or "")[:64],
+                product=str(meta.get("product") or "")[:255],
+                version=str(meta.get("version") or "")[:255],
+            )
+            session.add(svc)
+            session.flush()
+            counts["services"] += 1
+        else:
+            if not svc.service_name and meta.get("svc_name"):
+                svc.service_name = str(meta["svc_name"])[:64]
+            if not svc.product and meta.get("product"):
+                svc.product = str(meta["product"])[:255]
+            if not svc.version and meta.get("version"):
+                svc.version = str(meta["version"])[:255]
+        return svc
 
-            if ip:
-                db_host = session.scalar(select(Host).where(Host.ip == ip))
-                if not db_host:
-                    db_host = Host(ip=ip, hostname=host if host != ip else "")
-                    session.add(db_host)
-                    session.flush()
-                    host_count += 1
-
-                if db_host.hostname == "" and host != ip:
-                    db_host.hostname = host
-
-                hn_domain = hostname_as_domain(host)
-                if hn_domain:
-                    link_host_domain(session, db_host.id, hn_domain, commit=False)
-
-                svc = session.scalar(
-                    select(Service).where(
-                        Service.host_id == db_host.id,
-                        Service.port == port,
-                        Service.proto == "tcp",
-                    )
+    def _find_service(ip: str, port: int):
+        h = session.scalar(select(Host).where(Host.ip == ip))
+        if not h or not port:
+            return None
+        for proto in ("tcp", "udp"):
+            svc = session.scalar(
+                select(Service).where(
+                    Service.host_id == h.id,
+                    Service.port == port,
+                    Service.proto == proto,
                 )
-                if not svc:
-                    svc = Service(
-                        host_id=db_host.id,
-                        port=port,
-                        proto="tcp",
-                        state="open",
-                        service_name="",
-                    )
-                    session.add(svc)
-                    session.flush()
-                    service_count += 1
+            )
+            if svc:
+                return svc
+        return None
 
-                source_info = f"[bbot:{module}] Scope: {scope_desc}"
-                session.add(
-                    ServiceEvidence(
-                        service_id=svc.id,
-                        artifact_id=artifact.id,
-                        raw_output=source_info,
-                    )
+    def _add_evidence(svc: Service, module: str, scope_desc: str) -> None:
+        session.add(
+            ServiceEvidence(
+                service_id=svc.id,
+                artifact_id=artifact.id,
+                raw_output=f"[bbot:{module}] Scope: {scope_desc}".strip(),
+            )
+        )
+        session.flush()
+
+    def _note(
+        body: str,
+        severity: str,
+        tags: str,
+        host: str = "",
+        count_key: str = "notes",
+    ) -> None:
+        note = Note(
+            object_type="host",
+            object_id=0,
+            severity=severity,
+            tags=tags[:255],
+            body=body,
+        )
+        domain = hostname_as_domain(host)
+        if domain:
+            sub = session.scalar(select(Subdomain).where(Subdomain.fqdn == domain))
+            if sub:
+                note.object_type = "subdomain"
+                note.object_id = sub.id
+        if session.scalar(
+            select(Note.id).where(
+                Note.object_type == note.object_type,
+                Note.object_id == note.object_id,
+                Note.tags == note.tags,
+                Note.body == note.body,
+            ).limit(1)
+        ):
+            return
+        session.add(note)
+        session.flush()
+        counts[count_key] += 1
+
+    def _cloud_upsert(
+        provider: str,
+        name: str,
+        tenant_id: str = "",
+        app_id: str = "",
+        primary_domain: str = "",
+        counter: str = "cloud_items",
+        data_json: str = "",
+        dedupe: str = "name",
+    ) -> None:
+        provider = (provider or "other").strip().lower() or "other"
+        if dedupe == "azure" and tenant_id:
+            existing = session.scalar(
+                select(CloudItem).where(
+                    CloudItem.provider == provider,
+                    CloudItem.tenant_id == tenant_id,
                 )
+            )
+        elif dedupe == "app" and app_id:
+            existing = session.scalar(
+                select(CloudItem).where(
+                    CloudItem.provider == provider,
+                    CloudItem.app_id == app_id,
+                )
+            )
+        else:
+            existing = session.scalar(
+                select(CloudItem).where(
+                    CloudItem.provider == provider,
+                    CloudItem.name == name,
+                )
+            )
+        if existing:
+            return
+        session.add(
+            CloudItem(
+                provider=provider,
+                name=name[:255],
+                tenant_id=tenant_id[:128],
+                app_id=app_id[:128],
+                primary_domain=primary_domain[:255],
+                source_file=source_name,
+                data_json=data_json,
+            )
+        )
+        session.flush()
+        counts[counter] += 1
 
-        elif event_type == "URL":
-            url = data.get("data", "")
-            if url:
+    def _detect_cloud(dj: dict | None, tags: list, host: str, ds: str):
+        """Detect a cloud account/identity in a FINDING payload.
+
+        Returns (provider, name, tenant_id, app_id, dedupe) or None.
+        """
+        if dj:
+            if dj.get("azure_tenant_id") or dj.get("tenant_id"):
+                tid = str(dj.get("azure_tenant_id") or dj.get("tenant_id"))
+                return (
+                    "azure",
+                    str(dj.get("tenant_name") or tid)[:128],
+                    tid,
+                    "",
+                    "azure",
+                )
+            if dj.get("aws_access_key_id") or dj.get("access_key_id"):
+                ident = str(dj.get("account_id") or dj.get("access_key_id"))
+                return ("aws", ident[:128], "", ident, "app")
+            if dj.get("gcp_project_id") or dj.get("project_id"):
+                ident = str(dj.get("project_id") or dj.get("gcp_project_id"))
+                return ("gcp", ident[:128], "", ident, "app")
+            if dj.get("azure_app_id") or dj.get("application_id"):
+                ident = str(dj.get("azure_app_id") or dj.get("application_id"))
+                return (
+                    "azure",
+                    str(dj.get("app_name") or ident)[:128],
+                    "",
+                    ident,
+                    "app",
+                )
+        tag_str = ",".join(t for t in tags if isinstance(t, str)).lower()
+        for prov, keys in (
+            ("azure", ("azure", "microsoft")),
+            ("aws", ("aws", "amazon")),
+            ("gcp", ("gcp", "google")),
+            ("other", ("cloud",)),
+        ):
+            if any(k in tag_str for k in keys):
+                ident = (
+                    host
+                    or (dj.get("url") if dj else "")
+                    or str((dj or {}).get("description") or "")[:100]
+                    or ds[:100]
+                )
+                if not ident:
+                    return None
+                return (prov, str(ident)[:128], "", "", "name")
+        return None
+
+
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("type") or "").upper()
+            host = str(ev.get("host") or "").strip().lower().rstrip(".")
+            netloc = str(ev.get("netloc") or "").lower()
+            top_port = ev.get("port")
+            if not isinstance(top_port, int):
                 try:
-                    if not session.scalar(select(WebUrl).where(WebUrl.url == url)):
-                        parsed = urlparse(url)
-                        domain = parsed.netloc.lower()
-                        session.add(WebUrl(url=url, domain=domain))
-                        url_count += 1
-                except Exception:
+                    top_port = int(top_port) if top_port is not None else None
+                except (TypeError, ValueError):
+                    top_port = None
+            module = str(ev.get("module") or "")
+            scope_desc = str(ev.get("scope_description") or "")
+            tags = ev.get("tags") or []
+            if not isinstance(tags, list):
+                tags = [tags]
+            dj = ev.get("data_json")
+            if not isinstance(dj, dict):
+                dj = None
+            ds = str(ev.get("data") or "")
+            if dj is None and ds.startswith("{"):
+                try:
+                    maybe = json.loads(ds)
+                    if isinstance(maybe, dict):
+                        dj = maybe
+                except (ValueError, TypeError):
                     pass
 
-        elif event_type == "FINDING" or event_type == "TECHNOLOGY":
-            description = ""
-            if isinstance(data.get("data"), dict):
-                description = data.get("data", {}).get("description", "") or data.get(
-                    "data", {}
-                ).get("technology", "")
-            elif isinstance(data.get("data"), str):
-                try:
-                    description = json.loads(data.get("data", "{}")).get(
-                        "description", ""
+            if ev_type == "DNS_NAME":
+                fqdn = (str(dj.get("name") or "") if dj else ds) or netloc or host
+                if not fqdn or "." not in fqdn:
+                    continue
+                fqdn = fqdn.lower().rstrip(".")
+                _sub_upsert(fqdn)
+                resolved = ev.get("resolved_hosts") or []
+                resolved_ips: list[str] = []
+                if isinstance(resolved, list):
+                    for ip in resolved:
+                        ip = str(ip or "").strip()
+                        if _is_ip(ip):
+                            resolved_ips.append(ip)
+                            _link_host(_host_upsert(ip), fqdn)
+                children = ev.get("dns_children") or {}
+                if isinstance(children, dict):
+                    for rtype, vals in children.items():
+                        rtype = str(rtype or "").upper()
+                        if not rtype or rtype in ("A", "AAAA"):
+                            continue
+                        if isinstance(vals, str):
+                            vals = [vals]
+                        if not isinstance(vals, list):
+                            continue
+                        for v in vals:
+                            v = str(v or "")
+                            if not v:
+                                continue
+                            exists = session.scalar(
+                                select(RawDnsRecord).where(
+                                    RawDnsRecord.fqdn == fqdn,
+                                    RawDnsRecord.record_type == rtype,
+                                    RawDnsRecord.record_data == v,
+                                )
+                            )
+                            if exists is None:
+                                session.add(
+                                    RawDnsRecord(
+                                        fqdn=fqdn,
+                                        record_type=rtype,
+                                        record_data=v,
+                                        source=source_name,
+                                    )
+                                )
+                                counts["dns_records"] += 1
+                if not resolved_ips:
+                    pending.append(
+                        {
+                            "fqdn": fqdn,
+                            "kind": "dns",
+                            "port": None,
+                            "proto": None,
+                            "module": module,
+                            "scope_desc": scope_desc,
+                            "meta": {},
+                        }
                     )
-                except:
-                    description = data.get("data", "")
-
-            if description and host:
-                from .models import Note
-
-                note = Note(
-                    object_type="host",
-                    object_id=0,
-                    severity="info",
-                    tags=f"bbot,{module}",
-                    body=f"[{event_type}] {description}",
+            elif ev_type in ("DNS_NAME_UNRESOLVED", "DNS_NAME_UNVERIFIED"):
+                fqdn = (str(dj.get("name") or "") if dj else ds) or netloc or host
+                if not fqdn or "." not in fqdn:
+                    continue
+                fqdn = fqdn.lower().rstrip(".")
+                _sub_upsert(fqdn)
+                pending.append(
+                    {
+                        "fqdn": fqdn,
+                        "kind": "dns",
+                        "port": None,
+                        "proto": None,
+                        "module": module,
+                        "scope_desc": scope_desc,
+                        "meta": {},
+                    }
                 )
-                if DOMAIN_RE.match(host):
-                    sub = session.scalar(
-                        select(Subdomain).where(Subdomain.fqdn == host.lower())
-                    )
-                    if sub:
-                        note.object_type = "subdomain"
-                        note.object_id = sub.id
-
-                session.add(note)
-                note_count += 1
-
-    session.commit()
-
-    # Batch-resolve IPs for unresolved OPEN_TCP_PORT events
-    if unresolved_ports:
-        unique_hosts = list({e["host"] for e in unresolved_ports})
-        ip_map = resolve_ips_concurrent(unique_hosts)
-
-        for event in unresolved_ports:
-            host = event["host"]
-            port = event["port"]
-            module = event["module"]
-            scope_desc = event["scope_desc"]
-
-            resolved = ip_map.get(host, [])
-            ip = resolved[0] if resolved else host
-
-            if ip:
-                try:
-                    db_host = session.scalar(select(Host).where(Host.ip == ip))
-                    if not db_host:
-                        db_host = Host(ip=ip, hostname=host if host != ip else "")
-                        session.add(db_host)
-                        session.flush()
-                        host_count += 1
-
-                    if db_host.hostname == "" and host != ip:
-                        db_host.hostname = host
-
-                    hn_domain = hostname_as_domain(host)
-                    if hn_domain:
-                        link_host_domain(session, db_host.id, hn_domain, commit=False)
-
-                    svc = session.scalar(
-                        select(Service).where(
-                            Service.host_id == db_host.id,
-                            Service.port == port,
-                            Service.proto == "tcp",
+            elif ev_type in ("PROTOCOL", "OPEN_TCP_PORT", "OPEN_UDP_PORT"):
+                proto = "udp" if ev_type == "OPEN_UDP_PORT" else "tcp"
+                port = top_port
+                if port is None and dj is not None:
+                    port = dj.get("port")
+                if not isinstance(port, int):
+                    try:
+                        port = int(port)
+                    except (TypeError, ValueError):
+                        continue
+                meta: dict = {}
+                if ev_type == "PROTOCOL":
+                    t = str((dj or {}).get("transport") or "").lower()
+                    if t in ("tcp", "udp"):
+                        proto = t
+                    if dj is not None:
+                        meta["svc_name"] = str(
+                            dj.get("protocol_name") or dj.get("service_name") or ""
                         )
-                    )
-                    if not svc:
-                        svc = Service(
-                            host_id=db_host.id,
-                            port=port,
-                            proto="tcp",
-                            state="open",
-                            service_name="",
+                        meta["product"] = str(dj.get("product") or "")
+                        meta["version"] = str(dj.get("version") or "")
+                ip = _event_ip(ev)
+                if not ip and not _is_ip(host):
+                    if "." in host:
+                        pending.append(
+                            {
+                                "fqdn": host,
+                                "kind": "port",
+                                "port": port,
+                                "proto": proto,
+                                "module": module,
+                                "scope_desc": scope_desc,
+                                "meta": meta,
+                            }
                         )
-                        session.add(svc)
-                        session.flush()
-                        service_count += 1
-
-                    source_info = f"[bbot:{module}] Scope: {scope_desc}"
+                    continue
+                h = _host_upsert(ip)
+                svc = _svc_upsert(h, port, proto, meta)
+                _add_evidence(svc, module, scope_desc)
+            elif ev_type == "FINDING":
+                technique = str((dj or {}).get("technique") or "")
+                vuln_class = str((dj or {}).get("vuln_class") or "")
+                severity = _norm_severity((dj or {}).get("severity"))
+                description = str((dj or {}).get("description") or "").strip()
+                confidence = str((dj or {}).get("confidence") or "")
+                discovery = str(
+                    ev.get("discovery_context") or ev.get("discovery_path") or ""
+                )
+                title = str(
+                    (dj or {}).get("title")
+                    or description
+                    or technique
+                    or "bbot finding"
+                )[:255]
+                cves: list[str] = []
+                for t in tags:
+                    m = re.fullmatch(r"CVE-\d{4}-\d+", str(t or ""), flags=re.I)
+                    if m:
+                        cves.append(m.group(0).upper())
+                cve_str = ",".join(sorted(set(cves)))[:255]
+                ip = _event_ip(ev)
+                svc = _find_service(ip, top_port) if (
+                    ip and isinstance(top_port, int)
+                ) else None
+                if svc is not None:
+                    vc = vuln_class.lower()
+                    if "vuln" in vc or "cve" in vc:
+                        kind = "vulnerability"
+                    elif "misconfig" in vc:
+                        kind = "misconfiguration"
+                    else:
+                        kind = "info"
+                    detail = description
+                    if discovery:
+                        detail += f"\nDiscovered via: {discovery}"
+                    if confidence:
+                        detail += f"\nConfidence: {confidence}"
+                    if session.scalar(
+                        select(ServiceFinding.id).where(
+                            ServiceFinding.service_id == svc.id,
+                            ServiceFinding.script_name == (technique or "bbot")[:128],
+                            ServiceFinding.title == title,
+                        ).limit(1)
+                    ):
+                        continue
                     session.add(
-                        ServiceEvidence(
+                        ServiceFinding(
                             service_id=svc.id,
-                            artifact_id=artifact.id,
-                            raw_output=source_info,
+                            script_name=(technique or "bbot")[:128],
+                            kind=kind,
+                            severity=severity,
+                            title=title,
+                            detail=detail,
+                            cves=cve_str,
                         )
                     )
-                except Exception as e:
-                    print(f"[BBOT] Error processing port event for {host}:{port}: {e}")
+                    session.flush()
+                    counts["findings"] += 1
+                else:
+                    cloud = _detect_cloud(dj, tags, host, ds)
+                    if cloud is not None:
+                        prov, cname, tid, aid, dedupe = cloud
+                        _cloud_upsert(
+                            prov,
+                            cname,
+                            tid,
+                            aid,
+                            primary_domain=netloc or host,
+                            data_json=json.dumps(dj) if dj else ds,
+                            dedupe=dedupe,
+                        )
+                    body = description
+                    if discovery:
+                        body += f"\nDiscovered via: {discovery}"
+                    if confidence:
+                        body += f"\nConfidence: {confidence}"
+                    _note(
+                        body or "bbot finding",
+                        severity,
+                        f"bbot,{technique},{vuln_class}".strip(","),
+                        host=host or netloc,
+                        count_key="findings",
+                    )
+            elif ev_type in ("PASSWORD", "HASHED_PASSWORD"):
+                raw = ds
+                if dj is not None:
+                    raw = str(dj.get("password") or dj.get("secret") or ds)
+                user, sep, secret = raw.rpartition(":")
+                user = user.strip()
+                secret = secret.strip()
+                if not sep or not user or " " in user or not secret:
+                    continue
+                dom, uname = split_domain_user(user)
+                if not uname:
+                    continue
+                cands = session.scalars(
+                    select(NameItem).where(
+                        NameItem.ad_username.ilike(
+                            _like_escape(uname), escape="\\"
+                        )
+                    )
+                ).all()
+                pick = None
+                if cands:
+                    if dom:
+                        dl = dom.lower()
+                        pick = next(
+                            (c for c in cands if (c.domain or "").lower() == dl),
+                            cands[0],
+                        )
+                    else:
+                        pick = cands[0]
+                if pick is None:
+                    pick = NameItem(
+                        first_name="",
+                        middle_name="",
+                        last_name="",
+                        ad_username=uname,
+                        domain=dom,
+                    )
+                    session.add(pick)
+                    session.flush()
+                    counts["users"] += 1
+                if ev_type == "PASSWORD":
+                    if pick.password:
+                        _conflict(f"password already set for {uname}")
+                    else:
+                        pick.password = secret[:255]
+                else:
+                    if pick.ntlm_hash:
+                        _conflict(f"ntlm hash already set for {uname}")
+                    else:
+                        pick.ntlm_hash = secret[:255]
+            elif ev_type == "USERNAME":
+                uname = str(
+                    (dj or {}).get("username")
+                    or (dj or {}).get("user")
+                    or ds
+                ).strip()
+                if not uname or " " in uname:
+                    continue
+                dom, uname = split_domain_user(uname)
+                if not uname:
+                    continue
+                cands = session.scalars(
+                    select(NameItem).where(
+                        NameItem.ad_username.ilike(
+                            _like_escape(uname), escape="\\"
+                        )
+                    )
+                ).all()
+                pick = None
+                if cands:
+                    if dom:
+                        dl = dom.lower()
+                        pick = next(
+                            (c for c in cands if (c.domain or "").lower() == dl),
+                            cands[0],
+                        )
+                    else:
+                        pick = cands[0]
+                if pick is None:
+                    pick = NameItem(
+                        first_name="",
+                        middle_name="",
+                        last_name="",
+                        ad_username=uname,
+                        domain=dom,
+                    )
+                    session.add(pick)
+                    session.flush()
+                    counts["users"] += 1
+                elif dom and not pick.domain:
+                    pick.domain = dom
+                vu = session.scalar(select(ValidUser).where(ValidUser.username == uname))
+                if vu is None:
+                    session.add(
+                        ValidUser(
+                            username=uname,
+                            source=f"bbot:{module}"[:64],
+                        )
+                    )
+            elif ev_type == "SOCIAL":
+                url = str((dj or {}).get("url") or ds).strip()
+                if not url:
+                    continue
+                up = urlparse(url)
+                plat = str((dj or {}).get("platform") or "").strip()
+                if not plat:
+                    plat = _SOCIAL_HOSTS.get(up.netloc.lower(), up.netloc.lower())
+                if not plat:
+                    continue
+                handle = str(
+                    (dj or {}).get("handle") or (dj or {}).get("username") or ""
+                ).lstrip("@").strip()
+                if not handle and up.path:
+                    segs = [s for s in up.path.split("/") if s]
+                    handle = segs[-1] if segs else ""
+                if not handle:
+                    continue
+                sm = session.scalar(
+                    select(SocialMedia).where(
+                        SocialMedia.platform == plat,
+                        SocialMedia.handle == handle,
+                    )
+                )
+                if sm is None:
+                    sm = SocialMedia(
+                        platform=plat[:64],
+                        handle=handle[:255],
+                        url=url[:512],
+                        display_name=str((dj or {}).get("display_name") or "")[:255],
+                        bio=str((dj or {}).get("bio") or ""),
+                        artifact_id=artifact.id,
+                    )
+                    session.add(sm)
+                    session.flush()
+                    counts["social"] += 1
+                else:
+                    if not sm.url:
+                        sm.url = url[:512]
+                    if not sm.display_name:
+                        sm.display_name = str((dj or {}).get("display_name") or "")[:255]
+                    if not sm.bio:
+                        sm.bio = str((dj or {}).get("bio") or "")
+            elif ev_type == "CODE_REPOSITORY":
+                url = str((dj or {}).get("url") or ds).strip()
+                if not url:
+                    continue
+                up = urlparse(url)
+                plat = _REPO_HOSTS.get(up.netloc.lower(), up.netloc.lower() or "other")
+                segs = [s for s in up.path.split("/") if s]
+                org = segs[0] if len(segs) > 0 else ""
+                repo = segs[1] if len(segs) > 1 else ""
+                if not repo:
+                    continue
+                exists = session.scalar(
+                    select(CodeRepository).where(
+                        CodeRepository.platform == plat,
+                        CodeRepository.org == org,
+                        CodeRepository.repo == repo,
+                    )
+                )
+                if exists is None:
+                    session.add(
+                        CodeRepository(
+                            platform=plat[:64],
+                            org=org[:255],
+                            repo=repo[:255],
+                            url=url[:2048],
+                            description=str((dj or {}).get("description") or ""),
+                        )
+                    )
+                    session.flush()
+                    counts["repositories"] += 1
+            elif ev_type == "WEB_PARAMETER":
+                pname = str((dj or {}).get("name") or "").strip()
+                if not pname:
+                    continue
+                purl = str((dj or {}).get("url") or (dj or {}).get("path") or ds).strip()
+                qs = (dj or {}).get("query_string") or ""
+                if not isinstance(qs, str):
+                    qs = json.dumps(qs)
+                exists = session.scalar(
+                    select(WebParameter).where(
+                        WebParameter.name == pname,
+                        WebParameter.url == purl,
+                    )
+                )
+                if exists is None:
+                    session.add(
+                        WebParameter(
+                            name=pname[:255],
+                            url=purl[:2048],
+                            query_string=qs,
+                            notes=str(ev.get("discovery_context") or ""),
+                            source=source_name,
+                        )
+                    )
+                    session.flush()
+                    counts["web_parameters"] += 1
+            elif ev_type == "HTTP_RESPONSE":
+                url = str((dj or {}).get("url") or ds).strip()
+                if not url:
+                    continue
+                up = urlparse(url)
+                u = session.scalar(select(WebUrl).where(WebUrl.url == url))
+                if u is None:
+                    u = WebUrl(
+                        url=url[:2048],
+                        domain=up.netloc.lower()[:255],
+                        title=str((dj or {}).get("title") or "")[:512],
+                        status_code=_to_int((dj or {}).get("status_code")),
+                    )
+                    session.add(u)
+                    session.flush()
+                    counts["urls"] += 1
+                else:
+                    if not u.title:
+                        u.title = str((dj or {}).get("title") or "")[:512]
+                    if not u.status_code:
+                        u.status_code = _to_int((dj or {}).get("status_code"))
+            elif ev_type in ("URL", "URL_UNVERIFIED"):
+                url = ds if dj is None else str(dj.get("url") or ds)
+                url = str(url or "").strip()
+                if not url:
+                    continue
+                up = urlparse(url)
+                u = session.scalar(select(WebUrl).where(WebUrl.url == url))
+                if u is None:
+                    u = WebUrl(url=url[:2048], domain=up.netloc.lower()[:255])
+                    if ev_type == "URL_UNVERIFIED":
+                        u.notes = "unverified"
+                    session.add(u)
+                    session.flush()
+                    counts["urls"] += 1
+                elif ev_type == "URL_UNVERIFIED" and not u.notes:
+                    u.notes = "unverified"
+            elif ev_type == "IP_ADDRESS":
+                ip = ds or _event_ip(ev)
+                if not _is_ip(ip):
+                    continue
+                ip = ip.strip()
+                h = _host_upsert(ip)
+                hm = ev.get("host_metadata") or {}
+                if isinstance(hm, dict):
+                    rdns = str(hm.get("rdns") or hm.get("hostname") or "").strip()
+                    if rdns and not h.hostname and rdns != ip:
+                        h.hostname = rdns[:255]
+                tgs: list[str] = []
+                if dj is not None:
+                    cd = dj.get("cloud")
+                    if isinstance(cd, dict):
+                        tgs.append(str(cd.get("provider") or "cloud"))
+                    elif cd:
+                        tgs.append(str(cd))
+                    asn = dj.get("asn")
+                    if isinstance(asn, dict):
+                        an = asn.get("asn") or asn.get("number")
+                        if an is not None:
+                            tgs.append(f"asn{_to_int(an)}")
+                    elif isinstance(asn, int):
+                        tgs.append(f"asn{asn}")
+                    elif isinstance(asn, str) and asn.isdigit():
+                        tgs.append(f"asn{asn}")
+                    geo = dj.get("geo") or dj.get("geolocation")
+                    if isinstance(geo, dict):
+                        cc = str(geo.get("country_code") or geo.get("country") or "")
+                        if cc:
+                            tgs.append(cc[:8])
+                if tgs and not h.tag:
+                    h.tag = ",".join(dict.fromkeys(tgs))[:64]
+            elif ev_type == "IP_RANGE":
+                cidr = ds.strip()
+                if "/" not in cidr:
+                    continue
+                exists = session.scalar(
+                    select(IPRange).where(IPRange.cidr == cidr)
+                )
+                if exists is None:
+                    session.add(IPRange(cidr=cidr[:64], source=source_name))
+                    session.flush()
+                    counts["ip_ranges"] += 1
+            elif ev_type == "WAF":
+                ip = _event_ip(ev) or (ds if _is_ip(ds) else "")
+                if ip and _is_ip(ip):
+                    h = _host_upsert(ip.strip())
+                    h.waf = 1
+                    _note(
+                        f"WAF detected by {module}",
+                        "info",
+                        f"bbot,waf,{module}"[:255],
+                        host=ip.strip(),
+                    )
+            elif ev_type == "VIRTUAL_HOST":
+                vhost = str((dj or {}).get("name") or (dj or {}).get("host") or ds).strip()
+                if not vhost:
+                    continue
+                fqdn = vhost.lower().rstrip(".")
+                if "." in fqdn:
+                    _sub_upsert(fqdn)
+                _note(
+                    f"Virtual host {vhost}",
+                    "info",
+                    f"bbot,virtual-host,{module}"[:255],
+                    host=fqdn,
+                )
+            elif ev_type == "RAW_DNS_RECORD":
+                rtype = str(
+                    (dj or {}).get("type")
+                    or (dj or {}).get("record_type")
+                    or ""
+                ).upper()
+                rdata = (dj or {}).get("data")
+                if rdata is None:
+                    rdata = (dj or {}).get("record_data")
+                if rdata is None:
+                    rdata = ds
+                if isinstance(rdata, (list, tuple)):
+                    rdata = ",".join(str(x or "") for x in rdata)
+                rdata = str(rdata or "").strip()
+                if not rtype or not rdata:
+                    continue
+                fqdn = host or netloc
+                if not fqdn:
+                    continue
+                fqdn = fqdn.lower().rstrip(".")
+                exists = session.scalar(
+                    select(RawDnsRecord).where(
+                        RawDnsRecord.fqdn == fqdn,
+                        RawDnsRecord.record_type == rtype,
+                        RawDnsRecord.record_data == rdata,
+                    )
+                )
+                if exists is None:
+                    session.add(
+                        RawDnsRecord(
+                            fqdn=fqdn,
+                            record_type=rtype[:32],
+                            record_data=rdata,
+                            source=source_name,
+                        )
+                    )
+                    session.flush()
+                    counts["dns_records"] += 1
+            elif ev_type == "TECHNOLOGY":
+                # bbot 3.x writes the tech name under data_json.technology
+                # (top-level `data` is null); older shapes use `name`.
+                tname = str(
+                    (dj or {}).get("name")
+                    or (dj or {}).get("technology")
+                    or ds
+                ).strip()
+                if not tname:
+                    continue
+                tver = str((dj or {}).get("version") or "")
+                ip = _event_ip(ev)
+                port = top_port
+                svc = _find_service(ip, port) if (ip and isinstance(port, int)) else None
+                if svc is not None and not tver:
+                    tver = svc.product or ""
+                tnetloc = netloc or (
+                    host if (host and not _is_ip(host)) else ""
+                )
+                exists = session.scalar(
+                    select(Technology).where(
+                        Technology.name == tname,
+                        Technology.version == tver,
+                        Technology.netloc == tnetloc,
+                    )
+                )
+                if exists is None:
+                    session.add(
+                        Technology(
+                            name=tname[:255],
+                            version=tver[:255],
+                            netloc=tnetloc[:255],
+                            confidence=_to_int((dj or {}).get("confidence")),
+                            cpe=str((dj or {}).get("cpe") or "")[:255],
+                            source=source_name,
+                        )
+                    )
+                    session.flush()
+                    counts["technologies"] += 1
+            elif ev_type == "WEBSCREENSHOT":
+                b64 = str((dj or {}).get("screenshot") or ds or "")
+                if "," in b64 and b64.startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                b64 = b64.strip()
+                if not b64:
+                    continue
+                try:
+                    img = base64.b64decode(b64, validate=True)
+                except (ValueError, TypeError):
+                    continue
+                if not img:
+                    continue
+                up = urlparse(str((dj or {}).get("url") or ""))
+                if up.netloc:
+                    fqdn = up.netloc.lower().rstrip(".")
+                    port = up.port or (
+                        top_port if isinstance(top_port, int) else 443
+                    )
+                    scheme = up.scheme or (
+                        "https" if port == 443 else "http"
+                    )
+                else:
+                    fqdn = host or netloc
+                    port = top_port if isinstance(top_port, int) else 443
+                    scheme = "https" if port == 443 else "http"
+                if not fqdn:
+                    continue
+                existing = session.scalars(
+                    select(WebScreenshot).where(
+                        WebScreenshot.fqdn == fqdn,
+                        WebScreenshot.port == port,
+                        WebScreenshot.scheme == scheme,
+                        WebScreenshot.capture_mode == "bbot",
+                    )
+                ).first()
+                shot_dir = Path(artifact.stored_path).parent / "screenshots"
+                if existing is not None:
+                    if existing.screenshot_path and (
+                        shot_dir / existing.screenshot_path
+                    ).is_file():
+                        continue
+                shot_dir.mkdir(parents=True, exist_ok=True)
+                fname = (
+                    f"{fqdn.replace('.', '-')}_{port}_"
+                    f"{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}_"
+                    f"{uuid.uuid4().hex[:8]}_bbot.png"
+                )
+                (shot_dir / fname).write_bytes(img)
+                session.add(
+                    WebScreenshot(
+                        fqdn=fqdn[:255],
+                        port=port,
+                        scheme=scheme[:8],
+                        screenshot_path=fname,
+                        http_status=_to_int((dj or {}).get("status_code")),
+                        http_title=str((dj or {}).get("title") or "")[:512],
+                        target_ip=_event_ip(ev),
+                        capture_mode="bbot",
+                        created_at=datetime.utcnow(),
+                    )
+                )
+                session.flush()
+                counts["screenshots"] += 1
+            elif ev_type == "EMAIL_ADDRESS":
+                addr = ds if dj is None else str(dj.get("email") or ds)
+                addr = str(addr or "").strip().lower()
+                if "@" not in addr or "." not in addr.split("@")[-1]:
+                    continue
+                local, _, edom = addr.rpartition("@")
+                if not local or not edom:
+                    continue
+                em = session.scalar(select(Email).where(Email.email == addr))
+                if em is None:
+                    session.add(Email(email=addr[:320], domain=edom[:255]))
+                    session.flush()
+                    counts["emails"] += 1
+                nm = session.scalar(
+                    select(NameItem).where(NameItem.email == addr[:255])
+                )
+                if nm is None:
+                    session.add(
+                        NameItem(
+                            first_name="",
+                            middle_name="",
+                            last_name="",
+                            email=addr[:255],
+                        )
+                    )
+                    session.flush()
+                    counts["users"] += 1
+            elif ev_type == "STORAGE_BUCKET":
+                prov = str((dj or {}).get("provider") or "other")
+                bname = str(
+                    (dj or {}).get("bucket_name")
+                    or (dj or {}).get("name")
+                    or ds
+                ).strip()
+                if not bname:
+                    continue
+                _cloud_upsert(
+                    prov,
+                    bname,
+                    counter="buckets",
+                    data_json=json.dumps(dj) if dj else ds,
+                )
+            elif ev_type == "AZURE_TENANT":
+                # bbot 3.x writes hyphenated keys: tenant-id / tenant-names.
+                a_dj = dj or {}
+                tid = str(
+                    a_dj.get("tenant_id")
+                    or a_dj.get("azure_tenant_id")
+                    or a_dj.get("tenant-id")
+                    or ""
+                )
+                if not tid:
+                    continue
+                tname = a_dj.get("tenant_name") or a_dj.get("tenant-names") or ""
+                if isinstance(tname, (list, tuple)):
+                    tname = tname[0] if tname else ""
+                _cloud_upsert(
+                    "azure",
+                    str(tname or tid)[:128],
+                    tid,
+                    dedupe="azure",
+                    data_json=json.dumps(dj) if dj else ds,
+                )
+            elif ev_type == "AWS_ACCOUNT":
+                aid = str((dj or {}).get("account_id") or ds or "")
+                if not aid:
+                    continue
+                _cloud_upsert("aws", aid[:128], app_id=aid, dedupe="app")
+            elif ev_type == "GCP_PROJECT":
+                pid = str((dj or {}).get("project_id") or ds or "")
+                if not pid:
+                    continue
+                _cloud_upsert("gcp", pid[:128], app_id=pid, dedupe="app")
 
     session.commit()
-    return {
-        "subdomains": subdomain_count,
-        "hosts": host_count,
-        "services": service_count,
-        "urls": url_count,
-        "notes": note_count,
-    }
+
+    if pending:
+        seen: dict[str, list[dict]] = {}
+        for p in pending:
+            seen.setdefault(p["fqdn"], []).append(p)
+        resolved = resolve_ips_concurrent(list(seen.keys()))
+        for fqdn, entries in seen.items():
+            ips = resolved.get(fqdn) or []
+            for ip in ips:
+                if not _is_ip(ip):
+                    continue
+                h = _host_upsert(ip)
+                _link_host(h, fqdn)
+                for p in entries:
+                    if p.get("kind") == "port" and p.get("port"):
+                        meta = p.get("meta") or {}
+                        svc = _svc_upsert(
+                            h,
+                            int(p["port"]),
+                            p.get("proto") or "tcp",
+                            meta,
+                        )
+                        _add_evidence(svc, p.get("module") or "", p.get("scope_desc") or "")
+    session.commit()
+
+    result = dict(counts)
+    if conflicts:
+        result["conflicts"] = conflicts
+    return result
 
 
 def import_bbot_cloud(session: Session, artifact: Artifact, path: Path) -> dict:
-    import json
-    from sqlalchemy import text
-
-    subdomain_count = 0
-    host_count = 0
-    cloud_count = 0
-    note_count = 0
-
-    source_name = artifact.filename
-    content = path.read_text(encoding="utf-8", errors="ignore")
-    lines = content.splitlines()
-
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-
-        try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
-        event_type = data.get("type", "")
-        host = data.get("host", "")
-        module = data.get("module", "")
-        tags = data.get("tags", [])
-
-        if event_type == "DNS_NAME":
-            fqdn = host.lower().rstrip(".") if host else ""
-            if fqdn and DOMAIN_RE.match(fqdn):
-                if not session.scalar(select(Subdomain).where(Subdomain.fqdn == fqdn)):
-                    sub = Subdomain(fqdn=fqdn, root_domain=root_domain_guess(fqdn))
-                    session.add(sub)
-                    session.flush()
-                    subdomain_count += 1
-
-                    resolved = data.get("resolved_hosts", [])
-                    for ip in resolved:
-                        if ip:
-                            h = session.scalar(select(Host).where(Host.ip == ip))
-                            if not h:
-                                h = Host(ip=ip)
-                                session.add(h)
-                                session.flush()
-                                host_count += 1
-
-                            exists = session.execute(
-                                text(
-                                    "SELECT 1 FROM host_subdomains WHERE host_id = :hid AND subdomain_id = :sid"
-                                ),
-                                {"hid": h.id, "sid": sub.id},
-                            ).fetchone()
-                            if not exists:
-                                session.execute(
-                                    text(
-                                        "INSERT INTO host_subdomains (host_id, subdomain_id) VALUES (:hid, :sid)"
-                                    ),
-                                    {"hid": h.id, "sid": sub.id},
-                                )
-
-        elif event_type == "FINDING":
-            data_obj = data.get("data", {})
-            if not isinstance(data_obj, dict):
-                continue
-
-            description = data_obj.get("description", "")
-            url = data_obj.get("url", "")
-
-            provider = None
-            identifier = None
-
-            azure_tenant = data_obj.get("azure_tenant_id") or data_obj.get("tenant_id")
-            if azure_tenant:
-                provider = "azure"
-                identifier = azure_tenant
-
-            aws_key = data_obj.get("aws_access_key_id") or data_obj.get("access_key_id")
-            if aws_key:
-                provider = "aws"
-                identifier = aws_key
-
-            gcp_project = data_obj.get("gcp_project_id") or data_obj.get("project_id")
-            if gcp_project:
-                provider = "gcp"
-                identifier = gcp_project
-
-            azure_app = data_obj.get("azure_app_id") or data_obj.get("application_id")
-            if not identifier and azure_app:
-                provider = "azure"
-                identifier = azure_app
-
-            if not provider:
-                tag_str = ",".join(tags) if tags else ""
-                if (
-                    "cloud" in tag_str.lower()
-                    or "microsoft" in tag_str.lower()
-                    or "azure" in tag_str.lower()
-                    or "aws" in tag_str.lower()
-                    or "gcp" in tag_str.lower()
-                    or "google" in tag_str.lower()
-                    or "amazon" in tag_str.lower()
-                ):
-                    provider = "other"
-                    identifier = host or url or description[:100]
-
-            if provider and identifier:
-                tid = identifier if provider == "azure" else ""
-                app = identifier if provider != "azure" else ""
-                existing = session.execute(
-                    text(
-                        f"SELECT id FROM cloud_items WHERE provider = :prov AND (tenant_id = :tid OR app_id = :app)"
-                    ),
-                    {"prov": provider, "tid": tid, "app": app},
-                ).fetchone()
-
-                if not existing:
-                    session.execute(
-                        text(
-                            "INSERT INTO cloud_items (provider, name, tenant_id, app_id, primary_domain, source_file, created_at) VALUES (:prov, :name, :tid, :app, :domain, :src, :ts)"
-                        ),
-                        {
-                            "prov": provider,
-                            "name": identifier[:255],
-                            "tid": tid,
-                            "app": app,
-                            "domain": host or "",
-                            "src": source_name,
-                            "ts": datetime.utcnow(),
-                        },
-                    )
-                    cloud_count += 1
-            elif description and host:
-                from .models import Note
-
-                note = Note(
-                    object_type="host",
-                    object_id=0,
-                    severity="info",
-                    tags=f"bbot-cloud,{module}",
-                    body=f"[FINDING] {description}",
-                )
-                if DOMAIN_RE.match(host):
-                    sub = session.scalar(
-                        select(Subdomain).where(Subdomain.fqdn == host.lower())
-                    )
-                    if sub:
-                        note.object_type = "subdomain"
-                        note.object_id = sub.id
-
-                session.add(note)
-                note_count += 1
-
-    session.commit()
-    return {
-        "subdomains": subdomain_count,
-        "hosts": host_count,
-        "cloud_items": cloud_count,
-        "notes": note_count,
-    }
+    """BBOT cloud upload: handled by the same NDJSON pipeline as import_bbot."""
+    return import_bbot(session, artifact, path)
 
 
 _KERBEROAST_RE = re.compile(r"^\$krb5tgs\$(\d+)\$[*]?([^$]+)\$([^$]+)")

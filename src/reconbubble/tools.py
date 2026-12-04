@@ -17,6 +17,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -65,7 +66,7 @@ class ToolSpec:
     builtin: bool = False  # True = implemented in-process (no external binary)
     input_mode: str = "target"  # "target" (argv {target}) or "hosts_ports" (stdin host list + ports)
     wordlist_default: str = ""  # default wordlist for {wordlist} argv slot; UI shows an editable pre-filled box
-    category: str = "subdomain"  # UI grouping on the /tools page ("subdomain" | "smb")
+    category: str = "subdomain"  # UI grouping on the /tools page ("subdomain" | "smb" | "osint")
 
 
 def _bin_hint(bin_dir: str) -> str:
@@ -350,6 +351,7 @@ def build_tools(bin_dir: str | Path) -> dict:
             # (`prowler full <target> -o <tmpdir>` plus optional flags).
             argv=[],
             timeout=3600,
+            category="osint",
             bin_names=("prowler",),
             repo_url="https://github.com/waffl3ss/Prowler",
             network_note=(
@@ -366,6 +368,30 @@ def build_tools(bin_dir: str | Path) -> dict:
                     "git clone https://github.com/waffl3ss/Prowler && cd Prowler "
                     "&& go build -o prowler ." + _bin_hint(bin_dir)
                 ),
+            },
+        ),
+        "bbot": ToolSpec(
+            name="bbot",
+            label="BBOT",
+            # No argv template: the run is built per-job in run_bbot
+            # (`bbot -t <targets> -o <tmpdir> [-p preset] [-m modules] -y`).
+            argv=[],
+            timeout=3600,
+            category="osint",
+            bin_names=("bbot",),
+            repo_url="https://github.com/blacklanternsecurity/bbot",
+            network_note=(
+                "Active: broad OSINT sweep -- subdomain/DNS enumeration, "
+                "cloud assets, web URLs, emails, users, technologies, DNS "
+                "records and web screenshots. Results are auto-ingested into "
+                "subdomains, hosts, services, URLs, emails, users, cloud "
+                "items/buckets, findings, technologies, repositories, IP "
+                "ranges and screenshots. Accepts multiple targets (1-20) "
+                "per run; a preset or explicit module list is optional."
+            ),
+            install_commands={
+                "pipx": "pipx install bbot",
+                "pip": "pip install bbot",
             },
         ),
         "tls_certs": ToolSpec(
@@ -753,44 +779,67 @@ def _svc(fields, *tool_specs) -> dict:
 
     Each tool_spec is either "tool:source" (identity field map, for single-key
     services) or a (tool, source, {service_field: tool_field}) tuple.
+    tools[tool] is always a list of {source, map} entries: a tool that
+    consumes the service through several sources (e.g. bbot's modules)
+    carries multiple entries.
     """
-    tools = {}
+    tools: dict = {}
     for spec in tool_specs:
         if isinstance(spec, str):
             tool, source = spec.split(":", 1)
-            tools[tool] = {"source": source, "map": {f: f for f in fields}}
+            entry = {"source": source, "map": {f: f for f in fields}}
         else:
             tool, source, fmap = spec
-            tools[tool] = {"source": source, "map": dict(fmap)}
+            entry = {"source": source, "map": dict(fmap)}
+        tools.setdefault(tool, []).append(entry)
     return {"fields": [str(f) for f in fields], "tools": tools}
 
 
 # (canonical service, [fields], *tool_specs)
 _SERVICE_TABLE = [
     # shared single-key services
-    ("shodan", ["key"], "subfinder:shodan", "theharvester:shodan"),
-    ("virustotal", ["key"], "subfinder:virustotal", "theharvester:virustotal"),
-    ("github", ["key"], "subfinder:github", "theharvester:github"),
-    ("bevigil", ["key"], "subfinder:bevigil", "theharvester:bevigil"),
-    ("builtwith", ["key"], "subfinder:builtwith", "theharvester:builtwith"),
-    ("fullhunt", ["key"], "subfinder:fullhunt", "theharvester:fullhunt"),
+    ("shodan", ["key"], "subfinder:shodan", "theharvester:shodan",
+     ("bbot", "shodan_dns", {"key": "api_key"})),
+    ("virustotal", ["key"], "subfinder:virustotal", "theharvester:virustotal",
+     ("bbot", "virustotal", {"key": "api_key"})),
+    ("github", ["key"], "subfinder:github", "theharvester:github",
+     ("bbot", "github_usersearch", {"key": "api_key"}),
+     ("bbot", "github_org", {"key": "api_key"}),
+     ("bbot", "github_codesearch", {"key": "api_key"}),
+     ("bbot", "github_workflows", {"key": "api_key"}),
+     ("bbot", "git_clone", {"key": "api_key"})),
+    ("bevigil", ["key"], "subfinder:bevigil", "theharvester:bevigil",
+     ("bbot", "bevigil", {"key": "api_key"})),
+    ("builtwith", ["key"], "subfinder:builtwith", "theharvester:builtwith",
+     ("bbot", "builtwith", {"key": "api_key"})),
+    ("fullhunt", ["key"], "subfinder:fullhunt", "theharvester:fullhunt",
+     ("bbot", "fullhunt", {"key": "api_key"})),
     ("netlas", ["key"], "subfinder:netlas", "theharvester:netlas"),
     ("onyphe", ["key"], "subfinder:onyphe", "theharvester:onyphe"),
     ("intelx", ["key"], "subfinder:intelx", "theharvester:intelx"),
-    ("dnsdumpster", ["key"], "subfinder:dnsdumpster", "theharvester:dnsdumpster"),
-    ("securitytrails", ["key"], "subfinder:securitytrails", "theharvester:securityTrails"),
-    ("bufferover", ["key"], "subfinder:bufferover", "theharvester:bufferoverun"),
+    ("dnsdumpster", ["key"], "subfinder:dnsdumpster", "theharvester:dnsdumpster",
+     ("bbot", "dnsdumpster", {"key": "api_key"})),
+    ("securitytrails", ["key"], "subfinder:securitytrails", "theharvester:securityTrails",
+     ("bbot", "securitytrails", {"key": "api_key"})),
+    ("bufferover", ["key"], "subfinder:bufferover", "theharvester:bufferoverun",
+     ("bbot", "bufferoverrun", {"key": "api_key"})),
     ("whoisxml", ["key"], "subfinder:whoisxmlapi", "theharvester:whoisxml"),
     ("zoomeye", ["key"], "subfinder:zoomeyeapi", "theharvester:zoomeye"),
     # shared, per-tool field layout differs
     ("censys", ["id", "secret", "pattern"],
      ("subfinder", "censys", {"pattern": "key"}),
-     ("theharvester", "censys", {"id": "id", "secret": "secret"})),
+     ("theharvester", "censys", {"id": "id", "secret": "secret"}),
+     ("bbot", "censys_dns", {"pattern": "api_key"}),
+     ("bbot", "censys_ip", {"pattern": "api_key"})),
     # subfinder-only
-    ("alienvault", ["key"], "subfinder:alienvault"),
-    ("c99", ["key"], "subfinder:c99"),
-    ("certspotter", ["key"], "subfinder:certspotter"),
-    ("chaos", ["key"], "subfinder:chaos"),
+    ("alienvault", ["key"], "subfinder:alienvault",
+     ("bbot", "otx", {"key": "api_key"})),
+    ("c99", ["key"], "subfinder:c99",
+     ("bbot", "c99", {"key": "api_key"})),
+    ("certspotter", ["key"], "subfinder:certspotter",
+     ("bbot", "certspotter", {"key": "api_key"})),
+    ("chaos", ["key"], "subfinder:chaos",
+     ("bbot", "chaos", {"key": "api_key"})),
     ("chinaz", ["key"], "subfinder:chinaz"),
     ("digitalyama", ["key"], "subfinder:digitalyama"),
     ("dnsdb", ["key"], "subfinder:dnsdb"),
@@ -799,7 +848,8 @@ _SERVICE_TABLE = [
     ("driftnet", ["key"], "subfinder:driftnet"),
     ("fofa", ["key"], "subfinder:fofa"),
     ("hackertarget", ["key"], "subfinder:hackertarget"),
-    ("leakix", ["key"], "subfinder:leakix"),
+    ("leakix", ["key"], "subfinder:leakix",
+     ("bbot", "leakix", {"key": "api_key"})),
     ("merklemap", ["key"], "subfinder:merklemap"),
     ("profundis", ["key"], "subfinder:profundis"),
     ("passivetotal", ["key"], "subfinder:passivetotal"),
@@ -817,9 +867,11 @@ _SERVICE_TABLE = [
     # theHarvester-only
     ("bing", ["key"], "theharvester:bing"),
     ("criminalip", ["key"], "theharvester:criminalip"),
-    ("dehashed", ["key"], "theharvester:dehashed"),
+    ("dehashed", ["key"], "theharvester:dehashed",
+     ("bbot", "dehashed", {"key": "api_key"})),
     ("haveibeenpwned", ["key"], "theharvester:haveibeenpwned"),
-    ("hunter", ["key"], "theharvester:hunter"),
+    ("hunter", ["key"], "theharvester:hunter",
+     ("bbot", "hunterio", {"key": "api_key"})),
     ("hunterhow", ["key"], "theharvester:hunterhow"),
     ("leaklookup", ["key"], "theharvester:leaklookup"),
     ("pentesttools", ["key"], "theharvester:pentestTools"),
@@ -829,11 +881,47 @@ _SERVICE_TABLE = [
     ("tomba", ["key", "secret"],
      ("theharvester", "tomba", {"key": "key", "secret": "secret"})),
     ("venacus", ["key"], "theharvester:venacus"),
+    # bbot-only (no subfinder/theHarvester counterpart)
+    ("gitlab", ["key"],
+     ("bbot", "gitlab_com", {"key": "api_key"}),
+     ("bbot", "gitlab_onprem", {"key": "api_key"})),
+    ("postman", ["key"],
+     ("bbot", "postman", {"key": "api_key"}),
+     ("bbot", "postman_download", {"key": "api_key"})),
+    ("ip2location", ["key"],
+     ("bbot", "ip2location", {"key": "api_key"})),
+    ("ipstack", ["key"],
+     ("bbot", "ipstack", {"key": "api_key"})),
+    ("subdomainradar", ["key"],
+     ("bbot", "subdomainradar", {"key": "api_key"})),
+    ("trickest", ["key"],
+     ("bbot", "trickest", {"key": "api_key"})),
+    ("wpscan", ["key"],
+     ("bbot", "wpscan", {"key": "api_key"})),
+    ("otilabs", ["key"],
+     ("bbot", "otilabs", {"key": "api_key"})),
+    ("shodan_enterprise", ["key"],
+     ("bbot", "shodan_enterprise", {"key": "api_key"})),
 ]
 
 SERVICE_CATALOG = {
     name: _svc(fields, *specs) for name, fields, *specs in _SERVICE_TABLE
 }
+
+# Every bbot module that takes an `api_key` in its config section (union of
+# bbot 2.8.6 and 3.1.0; module name == source file stem). build_tool_env emits
+# a preset with all of these so the generated file documents every key bbot
+# can use; module *config* sections are not validated against installed
+# modules in either version, so the full template is safe.
+BBOT_KEY_MODULES = (
+    "bevigil", "bufferoverrun", "builtwith", "c99", "certspotter",
+    "censys_dns", "censys_ip", "chaos", "dehashed", "dnsdumpster",
+    "fullhunt", "git_clone", "github_codesearch", "github_org",
+    "github_usersearch", "github_workflows", "gitlab_com", "gitlab_onprem",
+    "hunterio", "ip2location", "ipstack", "leakix", "otilabs", "otx",
+    "postman", "postman_download", "securitytrails", "shodan_dns",
+    "shodan_enterprise", "subdomainradar", "trickest", "virustotal", "wpscan",
+)
 
 # Reverse lookups: source name in a tool -> (service, {tool_field: service_field})
 _reverse_map_cache: dict = {}
@@ -843,11 +931,9 @@ def _reverse_map(tool: str) -> dict:
     if tool not in _reverse_map_cache:
         rev: dict = {}
         for service, entry in SERVICE_CATALOG.items():
-            t = entry["tools"].get(tool)
-            if not t:
-                continue
-            inv = {tf: sf for sf, tf in t["map"].items()}
-            rev[t["source"]] = (service, inv)
+            for t in entry["tools"].get(tool) or ():
+                inv = {tf: sf for sf, tf in t["map"].items()}
+                rev[t["source"]] = (service, inv)
         _reverse_map_cache[tool] = rev
     return _reverse_map_cache[tool]
 
@@ -857,34 +943,46 @@ def keys_for_tool(tool: str, service_keys: dict) -> dict:
 
     service_keys: {service: {field: value}}. Returns the shape build_tool_env
     expects, dropping services the tool doesn't use or with no stored values.
+    A service feeding a tool through several sources (e.g. one GitHub token
+    into five bbot modules) contributes to each of them.
     """
     out: dict = {}
     for service, fields in (service_keys or {}).items():
         entry = SERVICE_CATALOG.get(str(service))
         if not entry:
             continue
-        tmap = entry["tools"].get(tool)
-        if not tmap:
-            continue
-        mapped = {}
-        for svc_field, tool_field in tmap["map"].items():
-            v = (fields or {}).get(svc_field)
-            if v:
-                mapped[str(tool_field)] = str(v)
-        if mapped:
-            out[tmap["source"]] = mapped
+        for tmap in entry["tools"].get(tool) or ():
+            mapped = {}
+            for svc_field, tool_field in tmap["map"].items():
+                v = (fields or {}).get(svc_field)
+                if v:
+                    mapped[str(tool_field)] = str(v)
+            if mapped:
+                out.setdefault(tmap["source"], {}).update(mapped)
     return out
 
 
 def service_key_registry() -> dict:
-    """service -> {fields, tools: {tool: source}} for the API-keys UI."""
+    """service -> {fields, tools: {tool: [source, ...]}} for the API-keys UI."""
     return {
         name: {
             "fields": entry["fields"],
-            "tools": {tool: t["source"] for tool, t in entry["tools"].items()},
+            "tools": {
+                tool: [t["source"] for t in specs]
+                for tool, specs in entry["tools"].items()
+            },
         }
         for name, entry in sorted(SERVICE_CATALOG.items())
     }
+
+
+def _bbot_flat_modules(data: dict) -> bool:
+    """True for a bare {module: {api_key: ...}} mapping (a bbot config pasted
+    without its top-level structure, or a preset's `config:` block)."""
+    vals = list(data.values())
+    if not vals or any(not isinstance(v, dict) for v in vals):
+        return False
+    return any("api_key" in v for v in vals)
 
 
 def parse_tool_config(content: str) -> dict:
@@ -892,6 +990,7 @@ def parse_tool_config(content: str) -> dict:
 
     Auto-detects the format:
       * theHarvester api-keys.yaml: top-level `apikeys:` -> {source: {field: value}}
+      * bbot bbot.yml / preset: `modules:` -> {module: {api_key: value}}
       * subfinder provider-config.yaml: flat {source: [value, ...]}
 
     Returns {tool, services, skipped} where skipped lists source names present
@@ -905,6 +1004,10 @@ def parse_tool_config(content: str) -> dict:
         raise ValueError("expected a non-empty YAML mapping")
     if isinstance(data.get("apikeys"), dict):
         tool, sources = "theharvester", data["apikeys"]
+    elif isinstance(data.get("modules"), dict):
+        tool, sources = "bbot", data["modules"]
+    elif _bbot_flat_modules(data):
+        tool, sources = "bbot", data
     else:
         tool, sources = "subfinder", data
     if not isinstance(sources, dict) or not sources:
@@ -934,6 +1037,30 @@ def parse_tool_config(content: str) -> dict:
             inv_lc = {k.lower(): v for k, v in inv.items()}
             svc_fields = {inv_lc[tf.lower()]: v for tf, v in nonempty.items()
                           if tf.lower() in inv_lc}
+        elif tool == "bbot":
+            if not isinstance(raw, dict):
+                continue
+            nonempty = {
+                str(f): str(v) for f, v in raw.items()
+                if v not in (None, "")
+            }
+            if "api_key" not in nonempty:
+                continue
+            hit = rev_lc.get(str(source).strip().lower())
+            if not hit:
+                skipped.append(str(source))
+                continue
+            service, inv = hit
+            svc_fields = {sf: nonempty[tf] for tf, sf in inv.items()
+                          if tf in nonempty}
+            if service == "censys":
+                # bbot stores censys as one "id:secret" value; split it so
+                # the same service also works for theHarvester.
+                cid, _, csecret = svc_fields.get("pattern", "").partition(":")
+                if cid and "id" not in svc_fields:
+                    svc_fields["id"] = cid
+                if csecret and "secret" not in svc_fields:
+                    svc_fields["secret"] = csecret
         else:  # subfinder: positional list of values
             if isinstance(raw, str):
                 raw = [raw]
@@ -966,6 +1093,149 @@ def _cleanup_tmp(paths: list) -> None:
                 p.unlink()
         except Exception:
             pass
+
+
+# ---- bbot native secrets file ------------------------------------------------
+# bbot (2.8+ and 3.x) reads ~/.config/bbot/secrets.yml on every run and
+# auto-creates a fully-commented template on first run. ReconBubble mirrors
+# the stored bbot API keys into that file so manual `bbot` CLI runs pick them
+# up too. The per-run temp preset (a file literally named secrets.yaml, passed
+# via -p after the user preset) guarantees stored keys still win at run time,
+# since bbot's load order is bbot.yml -> secrets.yml -> presets -> CLI.
+
+
+def bbot_secrets_path() -> Path:
+    """bbot's native secrets file. BBOT_SECRETS_FILE overrides (for tests)."""
+    override = os.environ.get("BBOT_SECRETS_FILE")
+    if override:
+        return Path(override)
+    return Path.home() / ".config" / "bbot" / "secrets.yml"
+
+
+def _bbot_secrets_load(path: Path) -> dict | None:
+    """Existing secrets-file content as a dict: {} when the file is missing
+    or is the all-commented template bbot auto-generates (safe_load -> None);
+    None when the file exists but does not parse as a mapping (corrupt)."""
+    if not path.is_file():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if data is None:
+        return {}
+    return data if isinstance(data, dict) else None
+
+
+def _bbot_secrets_data(path: Path, keys: dict) -> dict:
+    """Existing file content with `keys` ({module: {api_key: value}}) merged
+    under `modules:`. Returns {} when the existing file is corrupt."""
+    data = _bbot_secrets_load(path)
+    if data is None:
+        data = {}
+    modules = data.get("modules")
+    if not isinstance(modules, dict):
+        modules = data["modules"] = {}
+    for name, fields in (keys or {}).items():
+        v = str((fields or {}).get("api_key") or "").strip()
+        if not v:
+            continue
+        slot = modules.get(name)
+        if not isinstance(slot, dict):
+            slot = {}
+        slot["api_key"] = v
+        modules[name] = slot
+    return data
+
+
+def _bbot_secrets_write_atomic(path: Path, data: dict) -> None:
+    """Atomically write the secrets file owner-only, mirroring bbot's own
+    writer: mkstemp in the same directory, fchmod 0600 (or keep an existing
+    owner-only mode such as 0400), then os.replace (needs only directory
+    write permission, so a 0400-hardened file can still be swapped)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = 0o600
+    try:
+        existing = stat.S_IMODE(path.stat().st_mode)
+        if not existing & 0o077:
+            mode = existing
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".secrets.yml.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            yaml.safe_dump(data, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def sync_bbot_secrets(keys: dict) -> Path:
+    """Merge stored bbot keys into bbot's native secrets file.
+
+    keys: {module: {api_key: value}} (keys_for_tool("bbot", ...) shape). A
+    missing file or the all-commented template loads as empty; existing
+    content is preserved (comments are not -- the first write replaces the
+    template with the parsed+redumped mapping). A corrupt file is backed up
+    to <path>.corrupt-<ts> and rewritten only when there are keys to add,
+    since bbot refuses to read it anyway.
+    """
+    path = bbot_secrets_path()
+    has_key = any(
+        str((f or {}).get("api_key") or "").strip() for f in (keys or {}).values()
+    )
+    if _bbot_secrets_load(path) is None:
+        # File exists but is corrupt: bbot refuses to read it anyway.
+        # Back it up and start fresh, but only when we have keys to add --
+        # never destroy a user's file over an unrelated save.
+        if not has_key:
+            return path
+        try:
+            os.replace(
+                path, path.with_name(f"secrets.yml.corrupt-{int(time.time())}")
+            )
+        except Exception:
+            pass
+    _bbot_secrets_write_atomic(path, _bbot_secrets_data(path, keys))
+    return path
+
+
+def remove_bbot_secrets(names) -> Path | None:
+    """Remove `modules.<name>.api_key` entries from the native secrets file.
+    Returns the path when the file existed, else None. Never raises: a
+    corrupt or unexpected file is left as-is (bbot would reject it anyway).
+    Manually-added entries are never touched.
+    """
+    path = bbot_secrets_path()
+    if not path.is_file():
+        return None
+    data = _bbot_secrets_load(path)
+    if data is None:
+        return None
+    modules = data.get("modules")
+    if not isinstance(modules, dict):
+        return path
+    changed = False
+    for name in names:
+        name = str(name)
+        slot = modules.get(name)
+        if isinstance(slot, dict) and "api_key" in slot:
+            del slot["api_key"]
+            changed = True
+            if not slot:
+                del modules[name]
+    if changed:
+        _bbot_secrets_write_atomic(path, data)
+    return path
 
 
 def build_tool_env(spec: ToolSpec, keys: dict) -> tuple:
@@ -1039,6 +1309,31 @@ def build_tool_env(spec: ToolSpec, keys: dict) -> tuple:
             pass
         extra_env["HOME"] = str(home)
         tmp_roots.append(home)
+    elif spec.name == "bbot":
+        # bbot takes no env-var keys and no top-level `api_keys:`; keys live
+        # in each module's config section. Emit a temp preset (the only
+        # mechanism that survives OmegaConf in both 2.8+ and 3.x) with the
+        # full supported-module template; run_bbot passes it via `-p` AFTER
+        # the user preset so stored keys take precedence. Stored keys are
+        # also mirrored into bbot's native ~/.config/bbot/secrets.yml (see
+        # sync_bbot_secrets) so manual CLI runs pick them up too.
+        modules_cfg: dict = {name: {"api_key": ""} for name in BBOT_KEY_MODULES}
+        for name, fields in keys.items():
+            v = str((fields or {}).get("api_key") or "").strip()
+            if v and name in modules_cfg:
+                modules_cfg[name] = {"api_key": v}
+        home = Path(tempfile.mkdtemp(prefix="bbot_secrets_"))
+        cfg = home / "secrets.yaml"
+        cfg.write_text(
+            yaml.safe_dump(
+                {"name": "reconbubble", "config": {"modules": modules_cfg}},
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(cfg, 0o600)
+        extra_env["BBOT_KEYS_PRESET"] = str(cfg)
+        tmp_roots.append(home)
     return extra_env, tmp_roots
 
 
@@ -1047,12 +1342,35 @@ def tool_config_preview(spec: ToolSpec, keys: dict) -> dict:
 
     Uses the exact code path of a real run (build_tool_env), reads back the
     generated file, then cleans up. When no keys are stored, returns the
-    default file the tool reads instead.
+    default file the tool reads instead. bbot is special-cased: its canonical
+    home is the native secrets file, shown with the stored keys merged in
+    memory (no temp file).
 
     Returns {path, content, generated}: `path` is the canonical location the
     tool reads from (a temp file is written there at run time when
     `generated` is true).
     """
+    if spec.name == "bbot":
+        # The canonical home is bbot's native secrets file, kept in sync with
+        # the stored keys on save/import/delete and again at run time.
+        default = bbot_secrets_path()
+        has_key = any(
+            str((f or {}).get("api_key") or "").strip()
+            for f in (keys or {}).values()
+        )
+        if has_key:
+            return {
+                "path": str(default),
+                "content": yaml.safe_dump(
+                    _bbot_secrets_data(default, keys), sort_keys=True
+                ),
+                "generated": True,
+            }
+        return {
+            "path": str(default),
+            "content": default.read_text(errors="ignore") if default.is_file() else "",
+            "generated": False,
+        }
     env, tmp_roots = build_tool_env(spec, keys)
     try:
         if spec.name == "subfinder":
@@ -1412,6 +1730,275 @@ def run_prowler(
             "raw_error": "",
             "exit_code": None,
         }
+
+
+# ---- BBOT (external binary, long multi-module OSINT run) -------------------
+#
+# BBOT is Black Lantern Security's OSINT scanner. One
+# `bbot -t <targets> -o <tmpdir> -om json` process writes NDJSON (one event
+# per line) to output.json inside the output dir; the router stores that
+# file as an artifact and ingests it via parsers.import_bbot.  Late 2.x
+# (2.8+) and 3.x share the CLI; only --no-color is 3.x-only, so the major
+# version is probed once to decide whether to pass it (ANSI codes are
+# stripped from stored log lines as a fallback).  Screenshots ride inside
+# the NDJSON as base64, so storing the NDJSON alone is sufficient.
+
+_BBOT_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
+_BBOT_MAX_TARGETS = 20
+_BBOT_MAX_TARGET_LEN = 253
+
+
+def _bbot_major_version(bin_path: Path) -> int:
+    """Best-effort major version of a bbot binary; defaults to 3 on failure."""
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+        )
+        out = proc.stdout or ""
+        for ln in out.splitlines():
+            if "bbot" in ln.lower():
+                m = _BBOT_VERSION_RE.search(ln)
+                if m:
+                    return int(m.group(1))
+        m = _BBOT_VERSION_RE.search(out)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return 3
+
+
+def _find_bbot_ndjson(out_dir: Path):
+    """Locate the NDJSON file bbot wrote (output.json by default).
+
+    The json output module writes <home>/output.json where <home> is the
+    scan home under the -o dir; check the top level first, then any depth.
+    """
+    for name in ("output.json", "output.ndjson"):
+        p = out_dir / name
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+    for name in ("output.json", "output.ndjson"):
+        for p in sorted(out_dir.rglob(name)):
+            if p.is_file() and p.stat().st_size > 0:
+                return p
+    return None
+
+
+def _bbot_deps_error(out: str, err: str) -> str | None:
+    """Detect the "bbot needs sudo to install missing system deps" failure.
+
+    bbot's deps installer re-checks module system deps on every scan; when
+    one is missing it asks for a sudo password. ReconBubble spawns with
+    stdin=DEVNULL and no TTY, so the getpass fallback hits EOF and bbot dies
+    with an unhandled EOFError. Returns a friendly message, or None.
+    """
+    blob = f"{out}\n{err}".lower()
+    if (
+        "please enter sudo password" in blob
+        or "bbot_sudo_pass" in blob
+        or "no tty" in blob
+        or ("eoferror" in blob and "getpass" in blob)
+    ):
+        return (
+            "bbot is trying to install missing system dependencies and needs "
+            "sudo, which it cannot request from ReconBubble (no interactive "
+            "terminal). Run `bbot --install-all-deps` once in a terminal on "
+            "the server host, then retry."
+        )
+    return None
+
+
+def run_bbot(
+    spec: ToolSpec,
+    targets: list,
+    bin_dir: Path | None = None,
+    presets: tuple = (),
+    modules: tuple = (),
+    keys: dict | None = None,
+) -> dict:
+    """Run `bbot -t <targets>` in a temp output dir (blocking).
+
+    presets (optional): bbot preset names; each is passed with its own `-p`
+    flag, applied in order (later presets override earlier ones).
+
+    keys (optional): {module: {field: value}} from the stored service keys;
+    they are written to a temp preset passed via `-p` AFTER any user presets,
+    so stored keys take precedence, and mirrored into bbot's native
+    ~/.config/bbot/secrets.yml (best effort -- the temp preset always wins
+    at run time).
+
+    `--no-deps` is always passed: bbot must never try to install system
+    deps mid-scan (with no TTY that prompts for sudo and crashes with an
+    unhandled EOFError). Deps are installed once via
+    `bbot --install-all-deps` on the server host.
+
+    Returns the same shape as run_prowler plus "targets" (the accepted
+    list) and "ndjson" (path of the NDJSON output inside out_dir, or None).
+    """
+    cleaned = []
+    for t in targets or ():
+        t = str(t).strip().lower()
+        if t and t not in cleaned:
+            cleaned.append(t)
+    if not cleaned:
+        return {
+            "ok": False,
+            "error": "no targets provided",
+            "targets": [],
+            "out_dir": "",
+            "ndjson": None,
+            "raw": "",
+            "raw_error": "",
+            "exit_code": None,
+        }
+    if len(cleaned) > _BBOT_MAX_TARGETS:
+        return {
+            "ok": False,
+            "error": f"too many targets ({len(cleaned)}; max {_BBOT_MAX_TARGETS})",
+            "targets": cleaned,
+            "out_dir": "",
+            "ndjson": None,
+            "raw": "",
+            "raw_error": "",
+            "exit_code": None,
+        }
+    for t in cleaned:
+        if t.startswith("-") or len(t) > _BBOT_MAX_TARGET_LEN:
+            return {
+                "ok": False,
+                "error": f"invalid target: {t[:40]}",
+                "targets": cleaned,
+                "out_dir": "",
+                "ndjson": None,
+                "raw": "",
+                "raw_error": "",
+                "exit_code": None,
+            }
+    bin_path = find_tool(spec.name, spec, bin_dir)
+    if not bin_path:
+        return {
+            "ok": False,
+            "error": f"{spec.label} is not installed (see install hint)",
+            "targets": cleaned,
+            "out_dir": "",
+            "ndjson": None,
+            "raw": "",
+            "raw_error": "",
+            "exit_code": None,
+        }
+    out_dir = Path(tempfile.mkdtemp(prefix="bbot_"))
+    major = _bbot_major_version(bin_path)
+    extra_env, tmp_roots = build_tool_env(spec, keys or {})
+    keys_preset = extra_env.get("BBOT_KEYS_PRESET") or ""
+    if keys_preset:
+        # Mirror the stored keys into bbot's native secrets file so manual
+        # CLI runs and bbot's own load order see them too. Never fails the
+        # run: the temp preset still carries the keys via -p.
+        try:
+            sync_bbot_secrets(keys or {})
+        except Exception:
+            pass
+    argv = [str(bin_path), "-t", *cleaned, "-o", str(out_dir), "-om", "json", "-y"]
+    if major >= 3:
+        argv.append("--no-color")
+    # Never let bbot install deps mid-scan (see _bbot_deps_error).
+    argv.append("--no-deps")
+    for p in (str(x).strip() for x in (presets or ()) if str(x).strip()):
+        argv += ["-p", p]
+    if keys_preset:
+        # Stored keys take precedence: later presets override earlier ones.
+        argv += ["-p", keys_preset]
+    for m in sorted({str(x).strip() for x in (modules or ()) if str(x).strip()}):
+        argv += ["-m", m]
+    try:
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                start_new_session=True,
+            )
+        except Exception as e:
+            return {
+                "ok": False,
+                "error": f"failed to start {spec.label}: {e}",
+                "targets": cleaned,
+                "out_dir": str(out_dir),
+                "ndjson": None,
+                "raw": "",
+                "raw_error": "",
+                "exit_code": None,
+            }
+        timed_out = False
+        try:
+            out, err = proc.communicate(timeout=spec.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_group(proc)
+            try:
+                out, err = proc.communicate(timeout=10)
+            except Exception:
+                out, err = "", ""
+        out = (out or "")[:RAW_CAP]
+        err = err or ""
+        ndjson = _find_bbot_ndjson(out_dir)
+        if timed_out:
+            return {
+                "ok": False,
+                "error": f"{spec.label} timed out after {spec.timeout}s",
+                "targets": cleaned,
+                "out_dir": str(out_dir),
+                "ndjson": str(ndjson) if ndjson else None,
+                "raw": out,
+                "raw_error": err,
+                "exit_code": None,
+            }
+        if proc.returncode != 0:
+            error = _bbot_deps_error(out, err) or (
+                f"{spec.label} exited with code {proc.returncode}: "
+                f"{err.strip()[-500:] or 'no output'}"
+            )
+            return {
+                "ok": False,
+                "error": error,
+                "targets": cleaned,
+                "out_dir": str(out_dir),
+                "ndjson": str(ndjson) if ndjson else None,
+                "raw": out,
+                "raw_error": err,
+                "exit_code": proc.returncode,
+            }
+        return {
+            "ok": True,
+            "error": "",
+            "targets": cleaned,
+            "out_dir": str(out_dir),
+            "ndjson": str(ndjson) if ndjson else None,
+            "raw": out,
+            "raw_error": err,
+            "exit_code": proc.returncode,
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": f"{spec.label} failed: {e}",
+            "targets": cleaned,
+            "out_dir": str(out_dir),
+            "ndjson": None,
+            "raw": "",
+            "raw_error": "",
+            "exit_code": None,
+        }
+    finally:
+        _cleanup_tmp(tmp_roots)
 
 
 # ---- TLS certificate harvesting (in-process, no external binary) -----------

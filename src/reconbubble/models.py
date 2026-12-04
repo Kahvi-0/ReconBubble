@@ -44,6 +44,26 @@ class ScopeExclusion(Base):
     )
 
 
+class ScopeConflictDecision(Base):
+    """User decision for a scope conflict (item both in-scope and excluded).
+
+    Only non-open decisions are stored: status is 'deferred' (investigate
+    later) or 'ignored'. A conflict with no row is implicitly 'open'.
+    Resolving a conflict (keep in/out of scope) deletes its row.
+    """
+
+    __tablename__ = "scope_conflict_decisions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    value: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="deferred", index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, index=True
+    )
+
+
 class Subdomain(Base):
     __tablename__ = "subdomains"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -626,6 +646,79 @@ class UploadLog(Base):
     failed: Mapped[int] = mapped_column(Integer, default=0)
     unmatched: Mapped[str] = mapped_column(Text, default="[]")
     details: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, index=True
+    )
+
+
+class WebParameter(Base):
+    """A web request parameter captured from BBOT (WEB_PARAMETER events)."""
+
+    __tablename__ = "web_parameters"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), index=True)
+    url: Mapped[str] = mapped_column(String(2048), default="", index=True)
+    query_string: Mapped[str] = mapped_column(Text, default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, index=True
+    )
+
+
+class RawDnsRecord(Base):
+    """A non-A/AAAA DNS record (TXT/NS/SOA/CAA/BIMI/TLS-RPT/...) from BBOT."""
+
+    __tablename__ = "raw_dns_records"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fqdn: Mapped[str] = mapped_column(String(255), index=True)
+    record_type: Mapped[str] = mapped_column(String(32), index=True)
+    record_data: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, index=True
+    )
+
+
+class CodeRepository(Base):
+    """A code repository (GitHub/GitLab/...) referenced in BBOT output."""
+
+    __tablename__ = "code_repositories"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    platform: Mapped[str] = mapped_column(String(64), index=True, default="")
+    org: Mapped[str] = mapped_column(String(255), default="", index=True)
+    repo: Mapped[str] = mapped_column(String(255), default="", index=True)
+    url: Mapped[str] = mapped_column(String(2048), default="", index=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, index=True
+    )
+
+
+class Technology(Base):
+    """A detected technology with no host:port context (BBOT TECHNOLOGY)."""
+
+    __tablename__ = "technologies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), index=True)
+    version: Mapped[str] = mapped_column(String(255), default="")
+    netloc: Mapped[str] = mapped_column(String(255), default="", index=True)
+    confidence: Mapped[int] = mapped_column(Integer, default=0)
+    cpe: Mapped[str] = mapped_column(String(255), default="")
+    source: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, index=True
+    )
+
+
+class IPRange(Base):
+    """A CIDR / IP range reported by BBOT (IP_RANGE events)."""
+
+    __tablename__ = "ip_ranges"
+    __table_args__ = (UniqueConstraint("cidr", name="uq_ip_range_cidr"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    cidr: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    source: Mapped[str] = mapped_column(String(255), default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, index=True
     )

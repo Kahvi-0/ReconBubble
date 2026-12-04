@@ -90,6 +90,7 @@ from .tools import (
     keys_for_tool,
     parse_tool_config,
     service_key_registry,
+    sync_bbot_secrets,
     tool_config_preview,
     tool_version,
     validate_target,
@@ -104,7 +105,7 @@ from .tools import (
 )
 
 from .state import AppState
-from .helpers import _hostname_as_domain
+from .helpers import _hostname_as_domain, find_scope_conflicts
 from .routers import (
     dashboard,
     scope,
@@ -162,7 +163,8 @@ def _backfill_host_hostname_subdomains(session: Session) -> int:
     return count
 
 def create_app(
-    db_path: Path, workspace_root: Path | None = None, project_name: str = ""
+    db_path: Path, workspace_root: Path | None = None, project_name: str = "",
+    edit_enabled: bool = False,
 ) -> FastAPI:
     ws = Workspace.from_db(db_path, workspace_root)
     try:
@@ -185,6 +187,33 @@ def create_app(
         linked = _backfill_host_hostname_subdomains(s)
         if linked:
             print(f"[Startup] Linked {linked} host hostname(s) to subdomains")
+        # Mirror stored bbot keys into bbot's native ~/.config/bbot/secrets.yml
+        # so manual CLI runs pick them up. Keys stored before the native file
+        # existed are only mirrored here (later saves/imports/runs mirror too).
+        try:
+            service_keys: dict = {}
+            for r in s.query(ServiceApiKey).all():
+                if r.value:
+                    service_keys.setdefault(r.service, {})[r.field] = r.value
+            # A stored key counts as "mirrored" if it alone feeds a bbot
+            # module (one key can fan out to several bbot modules, so the
+            # module count is not the right number here).
+            mirrored = sum(
+                1
+                for service, fields in service_keys.items()
+                for f in fields
+                if keys_for_tool("bbot", {service: {f: fields[f]}})
+            )
+            total_stored = sum(len(v) for v in service_keys.values())
+            bbot_keys = keys_for_tool("bbot", service_keys)
+            if total_stored:
+                if bbot_keys:
+                    dest = sync_bbot_secrets(bbot_keys)
+                    print(f"[Startup] Service keys: {total_stored} stored ({mirrored} mirrored to bbot secrets at {dest}, {total_stored - mirrored} run-time only)")
+                else:
+                    print(f"[Startup] Service keys: {total_stored} stored (no bbot keys to mirror)")
+        except Exception as e:
+            print(f"[Startup] bbot secrets mirror skipped: {e}")
 
     app = FastAPI(title="ReconBubble", docs_url=None, redoc_url=None)
 
@@ -210,7 +239,13 @@ def create_app(
     templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
     templates.env.globals["project_name"] = (project_name or "").strip()
 
-    def _scope_is_empty() -> bool:
+    def _scope_page_state():
+        """(scope_is_empty, scope_alerts) computed per render.
+
+        scope_alerts: unresolved scope conflicts (item both in-scope and
+        excluded) with status 'open' or 'deferred' — shown by the warning
+        icon in the top bar on every page.
+        """
         with SessionLocal() as s:
             count = (
                 s.scalar(
@@ -218,7 +253,12 @@ def create_app(
                 )
                 or 0
             )
-        return count == 0
+            alerts = [
+                {"value": c["value"], "status": c["status"]}
+                for c in find_scope_conflicts(s)
+                if c["status"] in ("open", "deferred")
+            ]
+        return count == 0, alerts
 
     # Starlette/FastAPI changed TemplateResponse call style across versions.
     # Support both:
@@ -231,7 +271,9 @@ def create_app(
         if len(args) >= 2 and isinstance(args[0], str) and isinstance(args[1], dict):
             template_name = args[0]
             context = args[1]
-            context.setdefault("scope_is_empty", _scope_is_empty())
+            scope_is_empty, scope_alerts = _scope_page_state()
+            context.setdefault("scope_is_empty", scope_is_empty)
+            context.setdefault("scope_alerts", scope_alerts)
             request = context.get("request")
             if request is not None:
                 try:
@@ -250,7 +292,8 @@ def create_app(
 
 
     st = AppState(app=app, ws=ws, templates=templates,
-                 SessionLocal=SessionLocal, project_name=project_name)
+                 SessionLocal=SessionLocal, project_name=project_name,
+                 edit_enabled=edit_enabled)
 
     app.state.screenshot_jobs = {}
     app.state.screenshot_queue = asyncio.Queue()

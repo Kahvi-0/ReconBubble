@@ -249,6 +249,7 @@ def run(
     ram_browser: bool = typer.Option(False, "--ram-browser", help="Use a temporary RAM-backed Playwright browser directory when /dev/shm is available"),
     install_browser: bool = typer.Option(False, "--install-browser", help="Install Playwright Chromium before starting if it is missing"),
     with_deps: bool = typer.Option(False, "--with-deps", help="Pass --with-deps to Playwright when installing Chromium"),
+    enable_edit: bool = typer.Option(False, "--enable-edit", help="Enable the internal edit mode (currently: checklist map editor at /checklist/edit). Operator-only, off by default; not intended for end users."),
 ):
     if listen_all:
         bind = "0.0.0.0"
@@ -292,7 +293,7 @@ def run(
     try:
         if install_browser:
             _ensure_browser_installed(target, with_deps)
-        uvicorn.run(create_app(ws.db_path, ws.root, cfg.get("project", "")), host=bind, port=port, log_level="warning")
+        uvicorn.run(create_app(ws.db_path, ws.root, cfg.get("project", ""), edit_enabled=enable_edit), host=bind, port=port, log_level="warning")
     finally:
         if temp_dir is not None:
             temp_dir.cleanup()

@@ -27,6 +27,7 @@ from .models import (
     GlobalNote,
     ScopeItem,
     ScopeExclusion,
+    ScopeConflictDecision,
     CloudItem,
     ValidUser,
     Credential,
@@ -167,6 +168,52 @@ def _smb_user_label(name: NameItem) -> str:
 def load_scope_exclusions(s: Session) -> set[str]:
     rows = s.execute(select(ScopeExclusion)).scalars().all()
     return {r.fqdn.strip().lower().strip(".") for r in rows if r.fqdn.strip()}
+
+
+def _norm_fqdn(v: str) -> str:
+    return (v or "").strip().lower().strip(".")
+
+
+def find_scope_conflicts(s: Session) -> list[dict]:
+    """Find scope items that are both in-scope and excluded from scope.
+
+    A conflict is an in-scope *domain* scope item whose normalized value
+    exactly matches a ScopeExclusion fqdn. Each result carries the stored
+    decision status ('deferred' or 'ignored') or 'open' when no decision
+    exists yet.
+    """
+    in_scope_domains = (
+        s.execute(
+            select(ScopeItem).where(
+                ScopeItem.kind == "domain", ScopeItem.in_scope == 1
+            )
+        )
+        .scalars()
+        .all()
+    )
+    exclusions = s.execute(select(ScopeExclusion)).scalars().all()
+    excl_values = {_norm_fqdn(e.fqdn) for e in exclusions if _norm_fqdn(e.fqdn)}
+    if not excl_values:
+        return []
+    decisions = (
+        s.execute(select(ScopeConflictDecision)).scalars().all()
+    )
+    decision_map = {d.value: d.status for d in decisions}
+    conflicts = []
+    for it in in_scope_domains:
+        v = _norm_fqdn(it.value)
+        if v and v in excl_values:
+            conflicts.append(
+                {
+                    "value": v,
+                    "status": decision_map.get(v, "open"),
+                    "scope_item_id": it.id,
+                    "exclusion_id": None,
+                    "note": it.note or "",
+                }
+            )
+    conflicts.sort(key=lambda c: c["value"])
+    return conflicts
 
 # ---- Scope helpers ----
 def scope_sets(s: Session, sensitive_only: bool = False):
