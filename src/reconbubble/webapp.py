@@ -215,7 +215,17 @@ def create_app(
         except Exception as e:
             print(f"[Startup] bbot secrets mirror skipped: {e}")
 
-    app = FastAPI(title="ReconBubble", docs_url=None, redoc_url=None)
+    # Telemetry disabled entirely: ReconBubble has no OpenTelemetry setup and we
+    # want no OTel code paths running. With all signals off, FastAPI's native
+    # telemetry wrapper is never invoked per request and no providers/exporters
+    # are auto-created from OTEL_* env vars at startup.
+    # NOTE: the `telemetry` parameter requires fastapi >= 0.142.x (see pyproject).
+    app = FastAPI(
+        title="ReconBubble",
+        docs_url=None,
+        redoc_url=None,
+        telemetry={"tracing": False, "metrics": False, "logs": False, "auto_configure": False},
+    )
 
     @app.middleware("http")
     async def add_cache_headers(request: Request, call_next):
