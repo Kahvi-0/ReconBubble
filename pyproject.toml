@@ -15,6 +15,7 @@ dependencies = [
   "playwright>=1.40",
   "pyyaml>=6.0",
   "smbprotocol>=1.17.0",
+  "cryptography>=42.0",
 ]
 
 [project.scripts]
