@@ -247,7 +247,16 @@ body.notes-open .smb-panel.active { right: calc(min(480px, 90vw) + 10px); }
       </div>
       {% endfor %}
       {% else %}
-      <p class="muted" style="font-size:12px; margin:0;">No share entries yet. Use the &ldquo;Add share entries&rdquo; button above.</p>
+      <p class="muted" style="font-size:12px; margin:0 0 8px;">No share entries yet. Use the &ldquo;Add share entries&rdquo; button above, or generate an smbmap report and import it.</p>
+      <p class="muted" style="font-size:12px; margin:0 0 6px;">Put one IP or hostname per line in <code>targets.txt</code>, run smbmap, then paste the full output into <a href="/upload">Uploads</a> (type: SMB Shares) and assign it to the user whose credentials you used.</p>
+      <pre style="margin:0; padding:10px; background:#0d1117; border:1px solid #1a2332; border-radius:6px; color:#cbd5e1; font-size:12px; overflow-x:auto; white-space:pre;"># targets.txt &mdash; one IP or hostname per line:
+#   10.10.10.10
+#   10.10.10.20
+
+smbmap -u jsmith -p 'P@ssw0rd1' -d CORP --host-file targets.txt
+
+# or a single host:
+smbmap -u jsmith -p 'P@ssw0rd1' -d CORP 10.10.10.10</pre>
       {% endif %}
       </div>
     </div>
@@ -319,6 +328,7 @@ body.notes-open .smb-panel.active { right: calc(min(480px, 90vw) + 10px); }
     <div class="card" style="margin-top:12px;" id="smbUploadCard">
       <h3 style="margin-top:0; font-size:13px;">Upload SMBMAP data</h3>
       <p class="muted" style="font-size:12px; margin-bottom:8px;">Import SMBMAP output and assign it to a user from the upload page.</p>
+      <p class="muted" style="font-size:11px; margin:0 0 8px;">No output yet? <code>smbmap -u USER -p PASS -d DOMAIN --host-file targets.txt</code> (one target per line) or <code>smbmap -u USER -p PASS -d DOMAIN IP</code>.</p>
       <a class="btn" href="/upload">Open Upload</a>
     </div>
   </div>

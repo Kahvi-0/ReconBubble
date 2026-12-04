@@ -3,7 +3,7 @@
 <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
   <div>
     <h1>Mind Map Editor</h1>
-    <p class="muted" style="margin-bottom:12px;">Cytoscape visual editor. Mark Initial to enable Unchecked/Vulnerable/Not Vulnerable controls in view.</p>
+    <p class="muted" style="margin-bottom:12px;">Cytoscape visual editor. Mark Initial to enable the vulnerability buttons in view. The How-To (Markdown) and Sources fields below fill the expansion boxes on the view page — the note supports headings, code blocks, bold/italic, links and lists, with a live preview. The three map-level labels apply to every box; select a box to override its labels per-box (blank = use the map label). Auto Layout re-arranges the map so child boxes sit directly under their parents in compact rows — drag to fine-tune, then Save to keep positions. Save persists the map to the database and stays on this page so you can keep going. For sub-boxes (vulnerable branches), tick Exploitable Checkbox to show the Exploitable toggle on that box in the view — SCCM unauth sub-boxes default to on, tick it for any other branch to enable, uncheck it to hide.</p>
   </div>
   <a class="btn" href="{{ '/checklist' if map_name == 'authenticated' else '/checklist-unauthenticated' }}">Back To View</a>
 </div>
@@ -14,6 +14,22 @@
 #edit-panel { margin-top:10px; padding:10px; border:1px solid #2f2f2f; border-radius:8px; display:grid; grid-template-columns:repeat(3,minmax(180px,1fr)); gap:8px; }
 #edit-panel label { font-size:12px; color:#bbb; }
 #edit-panel .full { grid-column: 1 / -1; }
+#labels-panel { margin-bottom:10px; padding:10px; border:1px solid #2f2f2f; border-radius:8px; display:grid; grid-template-columns:repeat(3,minmax(180px,1fr)); gap:8px; }
+#labels-panel label { font-size:12px; color:#bbb; }
+#edit-panel textarea { width:100%; box-sizing:border-box; }
+.md-body { font-size:13px; line-height:1.55; color:#d7dde5; word-wrap:break-word; }
+.md-body h1, .md-body h2, .md-body h3, .md-body h4 { margin:8px 0 4px; color:#eaf1f8; line-height:1.3; }
+.md-body h1 { font-size:17px; }
+.md-body h2 { font-size:15px; }
+.md-body h3 { font-size:14px; }
+.md-body h4 { font-size:13px; }
+.md-body p { margin:4px 0; }
+.md-body pre { background:#10151b; border:1px solid #2f2f2f; border-radius:6px; padding:8px 10px; margin:6px 0; overflow-x:auto; }
+.md-body pre code { background:none; border:none; padding:0; font-size:12px; color:#c9e3ff; }
+.md-body code { background:#10151b; border:1px solid #2f2f2f; border-radius:4px; padding:1px 5px; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; color:#c9e3ff; }
+.md-body ul, .md-body ol { margin:4px 0; padding-left:22px; }
+.md-body li { margin:2px 0; }
+.md-body a { color:#9ad; }
 </style>
 
 <div class="editor-top">
@@ -27,7 +43,14 @@
   <button class="btn" type="button" id="addBranchBtn">Add Vulnerable Branch</button>
   <button class="btn" type="button" id="addEdgeBtn">Add Base->Base Edge</button>
   <button class="btn" type="button" id="deleteBtn">Delete Selected</button>
+  <button class="btn" type="button" id="autoLayoutBtn" title="Re-arrange: child boxes directly under parents, compact rows">Auto Layout</button>
   <button class="btn" type="button" id="saveBtn">Save</button>
+</div>
+
+<div id="labels-panel">
+  <div><label for="blUnchecked">Button Label: Unchecked</label><input id="blUnchecked" placeholder="Unchecked" /></div>
+  <div><label for="blVuln">Button Label: Vulnerable</label><input id="blVuln" placeholder="Vulnerable" /></div>
+  <div><label for="blNotVuln">Button Label: Not Vulnerable</label><input id="blNotVuln" placeholder="Not Vulnerable" /></div>
 </div>
 
 <div id="mindmap-editor" class="no-smooth"></div>
@@ -40,7 +63,18 @@
   <div><label>Color Start (node)</label><input id="fColorStart" /></div>
   <div><label>Color End (node)</label><input id="fColorEnd" /></div>
   <div><label>Initial (node)</label><input id="fInitial" type="checkbox" /></div>
+  <div><label>Exploitable Checkbox (branch)</label><input id="fShowExploit" type="checkbox" /></div>
   <div class="full"><label>Exploit Text (node) / Child Text (branch)</label><input id="fText" /></div>
+  <div class="full"><label>How-To (Markdown, node / branch)</label><textarea id="fNote" rows="6" placeholder="## Step title&#10;Some **bold** text and `inline code`.&#10;&#10;```&#10;command one&#10;command two&#10;```&#10;&#10;- bullet point&#10;- [reference](https://example.com)"></textarea></div>
+  <div class="full"><label>How-To Preview</label><div id="fNotePreview" class="md-body" style="min-height:18px;"></div></div>
+  <div class="full"><label>How-To Sources (node / branch), one per line</label><textarea id="fSources" rows="2" placeholder="https://example.com"></textarea></div>
+  <div class="full"><label>Box Button Labels (node only; blank = use the map labels above)</label>
+    <div style="display:grid;grid-template-columns:repeat(3,minmax(180px,1fr));gap:8px;">
+      <input id="nblUnchecked" placeholder="Unchecked" />
+      <input id="nblVuln" placeholder="Vulnerable" />
+      <input id="nblNotVuln" placeholder="Not Vulnerable" />
+    </div>
+  </div>
   <div><label>Edge Source Key</label><input id="edgeFrom" /></div>
   <div><label>Edge Target Key</label><input id="edgeTo" /></div>
   <div><label>Edge Label</label><input id="edgeLabel" /></div>
@@ -51,5 +85,6 @@
   window.CHECKLIST_MAP_NAME = {{ map_name | tojson }};
 </script>
 <script src="/static/vendor/cytoscape.min.js"></script>
-<script src="/static/checklist_cyto_edit.js"></script>
+<script src="/static/md_render.js?v=6"></script>
+<script src="/static/checklist_cyto_edit.js?v=7"></script>
 {% endblock %}

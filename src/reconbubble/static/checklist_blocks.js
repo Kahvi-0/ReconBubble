@@ -33,6 +33,7 @@
     label: b.label || b.option_key || b.id || `Branch ${i}`,
     title: b.title || b.label || b.id || `Branch ${i}`,
     text: b.text || '',
+    show_exploit: b.show_exploit,
   }));
 
   const state = { status: {}, branch: {}, notes: {} };
@@ -40,6 +41,13 @@
 
   function gradient(c1, c2) {
     return `linear-gradient(135deg, ${c1}, ${c2})`;
+  }
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
   }
 
   function saveKey(key, payload) {
@@ -148,7 +156,13 @@
         card.appendChild(tx);
       }
 
-      if (child.parent_id === 'sccm_unauth') {
+      // Exploitable checkbox: sccm_unauth children keep the legacy default
+      // (shown unless explicitly disabled); other branches only when their
+      // show_exploit flag is set in the map editor.
+      const showExploit = child.parent_id === 'sccm_unauth'
+        ? child.show_exploit !== 0 && child.show_exploit !== false
+        : child.show_exploit === 1 || child.show_exploit === true;
+      if (showExploit) {
         const exploitKey = `${child.id}_exploitable`;
         const isExploitable = !!state.status[exploitKey];
 

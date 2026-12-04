@@ -6,7 +6,7 @@ from urllib.parse import quote_plus, parse_qsl, urlencode, urlsplit
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from fastapi import APIRouter, Request, UploadFile, File, Form, Query, Response
+from fastapi import APIRouter, HTTPException, Request, UploadFile, File, Form, Query, Response
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 
 from sqlalchemy import select, func, text, or_
@@ -1683,6 +1683,7 @@ def build(st: AppState, app) -> APIRouter:
                 {
                     "id": "sccm_pxe",
                     "parent_id": "sccm_unauth",
+                    "show_exploit": 1,
                     "label": "PXE discovery path",
                     "title": "PXE Exposure",
                     "text": "PXE services exposed enough data for unauth reconnaissance.",
@@ -1699,6 +1700,7 @@ def build(st: AppState, app) -> APIRouter:
                 {
                     "id": "sccm_policy_read",
                     "parent_id": "sccm_unauth",
+                    "show_exploit": 1,
                     "label": "Unauth policy read",
                     "title": "Unauthenticated Policy Access",
                     "text": "SCCM policies readable without valid credentials.",
@@ -1710,6 +1712,7 @@ def build(st: AppState, app) -> APIRouter:
                 {
                     "id": "sccm_file_read",
                     "parent_id": "sccm_unauth",
+                    "show_exploit": 1,
                     "label": "Unauth file read",
                     "title": "Unauthenticated File Access",
                     "text": "SCCM distribution/file endpoints exposed sensitive artifacts.",
@@ -1896,6 +1899,32 @@ def build(st: AppState, app) -> APIRouter:
             ],
         }
 
+    def _merge_howto_commands(data: dict) -> bool:
+        """One-shot fold of legacy per-line how-to commands into the note.
+
+        Pre-markdown how-to boxes stored commands as a list rendered as a
+        separate code block. The editor now writes a single Markdown note, so
+        on first load after the upgrade each node/branch's commands are
+        appended to its note as a fenced code block and the list is emptied.
+        Mutates the node dicts in place; returns True if anything changed.
+        """
+        changed = False
+        items = list(data.get("nodes") or []) + list(
+            data.get("vuln_branches") or []
+        )
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cmds = [str(c) for c in (item.get("commands") or []) if str(c).strip()]
+            if not cmds:
+                continue
+            fence = "```\n" + "\n".join(cmds) + "\n```"
+            note = str(item.get("note") or "").strip()
+            item["note"] = (note + "\n\n" + fence) if note else fence
+            item["commands"] = []
+            changed = True
+        return changed
+
     def _load_checklist_map(s: Session, map_name: str) -> dict:
         row = s.execute(
             text(
@@ -1905,6 +1934,17 @@ def build(st: AppState, app) -> APIRouter:
         ).fetchone()
         if not row:
             default = _default_checklist_map(map_name)
+            # Fold legacy commands lists into Markdown notes before first
+            # persist; payload shares default's node/branch list objects, so
+            # the in-place merge is also reflected in the dict returned below.
+            payload = {
+                "_migrated_howto": True,
+                "_migrated_md": True,
+                "nodes": default["nodes"],
+                "edges": default["edges"],
+                "vuln_branches": default.get("vuln_branches", []),
+            }
+            _merge_howto_commands(payload)
             s.execute(
                 text(
                     "INSERT INTO checklist_maps(map_name, title, phase_label, data_json, updated_at) "
@@ -1914,13 +1954,7 @@ def build(st: AppState, app) -> APIRouter:
                     "n": map_name,
                     "t": default["title"],
                     "p": default["phase_label"],
-                    "d": json.dumps(
-                        {
-                            "nodes": default["nodes"],
-                            "edges": default["edges"],
-                            "vuln_branches": default.get("vuln_branches", []),
-                        }
-                    ),
+                    "d": json.dumps(payload),
                     "u": datetime.utcnow().isoformat(),
                 },
             )
@@ -1933,6 +1967,15 @@ def build(st: AppState, app) -> APIRouter:
             and not data.get("vuln_branches")
         ):
             default = _default_checklist_map(map_name)
+            # Same in-place pre-merge as the insert path above.
+            reseed = {
+                "_migrated_howto": True,
+                "_migrated_md": True,
+                "nodes": default["nodes"],
+                "edges": default["edges"],
+                "vuln_branches": default.get("vuln_branches", []),
+            }
+            _merge_howto_commands(reseed)
             s.execute(
                 text(
                     "UPDATE checklist_maps SET title = :t, phase_label = :p, data_json = :d, updated_at = :u "
@@ -1942,20 +1985,19 @@ def build(st: AppState, app) -> APIRouter:
                     "n": map_name,
                     "t": default["title"],
                     "p": default["phase_label"],
-                    "d": json.dumps(
-                        {
-                            "nodes": default["nodes"],
-                            "edges": default["edges"],
-                            "vuln_branches": default.get("vuln_branches", []),
-                        }
-                    ),
+                    "d": json.dumps(reseed),
                     "u": datetime.utcnow().isoformat(),
                 },
             )
             s.commit()
             return default
 
-        if map_name in ("unauthenticated", "authenticated"):
+        # One-shot migration: rows seeded before how-to content existed get
+        # missing fields/nodes filled from the defaults once, then the row is
+        # marked user-owned and loads never mutate it again, so edits and
+        # deletions made in the editor are permanent.
+        if map_name in ("unauthenticated", "authenticated") and not data.get("_migrated_howto"):
+            data["_migrated_howto"] = True
             default = _default_checklist_map(map_name)
             cur_nodes = (
                 data.get("nodes", []) if isinstance(data.get("nodes"), list) else []
@@ -1968,7 +2010,6 @@ def build(st: AppState, app) -> APIRouter:
             cur_node_keys = {str(n.get("key") or "") for n in cur_nodes}
             cur_branch_ids = {str(b.get("id") or "") for b in cur_branches}
 
-            added = False
             howto_fields = ("commands", "sources", "note")
             for n in default.get("nodes", []):
                 k = str(n.get("key") or "")
@@ -1976,17 +2017,18 @@ def build(st: AppState, app) -> APIRouter:
                     continue
                 if k not in cur_node_keys:
                     cur_nodes.append(n)
-                    added = True
                     continue
                 cur = next(
                     (c for c in cur_nodes if str(c.get("key") or "") == k), None
                 )
                 if cur is None:
                     continue
+                # Fill-only: populate how-to fields that are missing from a
+                # pre-existing row, but never overwrite values the user saved
+                # (an explicitly cleared field is present and left alone).
                 for field in howto_fields:
-                    if field in n and cur.get(field) != n[field]:
+                    if field in n and field not in cur:
                         cur[field] = n[field]
-                        added = True
 
             for b in default.get("vuln_branches", []):
                 bid = str(b.get("id") or "")
@@ -1994,7 +2036,6 @@ def build(st: AppState, app) -> APIRouter:
                     continue
                 if bid not in cur_branch_ids:
                     cur_branches.append(b)
-                    added = True
                     continue
                 cur = next(
                     (c for c in cur_branches if str(c.get("id") or "") == bid), None
@@ -2002,26 +2043,47 @@ def build(st: AppState, app) -> APIRouter:
                 if cur is None:
                     continue
                 for field in howto_fields:
-                    if field in b and cur.get(field) != b[field]:
+                    if field in b and field not in cur:
                         cur[field] = b[field]
-                        added = True
 
-            if added:
-                data["nodes"] = cur_nodes
-                data["vuln_branches"] = cur_branches
-                if not isinstance(data.get("edges"), list):
-                    data["edges"] = default.get("edges", [])
-                s.execute(
-                    text(
-                        "UPDATE checklist_maps SET data_json = :d, updated_at = :u WHERE map_name = :n"
-                    ),
-                    {
-                        "n": map_name,
-                        "d": json.dumps(data),
-                        "u": datetime.utcnow().isoformat(),
-                    },
-                )
-                s.commit()
+            data["nodes"] = cur_nodes
+            data["vuln_branches"] = cur_branches
+            if not isinstance(data.get("edges"), list):
+                data["edges"] = default.get("edges", [])
+            s.execute(
+                text(
+                    "UPDATE checklist_maps SET data_json = :d, updated_at = :u WHERE map_name = :n"
+                ),
+                {
+                    "n": map_name,
+                    "d": json.dumps(data),
+                    "u": datetime.utcnow().isoformat(),
+                },
+            )
+            s.commit()
+        # One-shot markdown merge: legacy rows (including how-to fields just
+        # backfilled above) stored commands as a list; the editor now writes a
+        # single Markdown note, so fold the commands into the note as a fenced
+        # code block exactly once. Runs after the how-to backfill so the fold
+        # sees the final command lists.
+        if (
+            map_name in ("unauthenticated", "authenticated")
+            and not data.get("_migrated_md")
+        ):
+            _merge_howto_commands(data)
+            data["_migrated_md"] = True
+            s.execute(
+                text(
+                    "UPDATE checklist_maps SET data_json = :d, updated_at = :u WHERE map_name = :n"
+                ),
+                {
+                    "n": map_name,
+                    "d": json.dumps(data),
+                    "u": datetime.utcnow().isoformat(),
+                },
+            )
+            s.commit()
+        button_labels = data.get("button_labels")
         return {
             "title": row[0]
             or (
@@ -2033,36 +2095,21 @@ def build(st: AppState, app) -> APIRouter:
             "nodes": data.get("nodes", []),
             "edges": data.get("edges", []),
             "vuln_branches": data.get("vuln_branches", []),
+            "button_labels": button_labels if isinstance(button_labels, dict) else {},
         }
 
     @router.get("/checklist-unauthenticated", response_class=HTMLResponse)
     def checklist_unauthenticated_page(request: Request):
         with st.db() as s:
             map_data = _load_checklist_map(s, "unauthenticated")
-        for n in map_data.get("nodes", []):
-            if str(n.get("key") or "") == "sccm_unauth":
-                n["label"] = "SCCM Unauthenticated Vulnerabilities"
-                n["exploit_text"] = (
-                    "Track SCCM servers and validate unauthenticated vulnerability paths."
-                )
-        for b in map_data.get("vuln_branches", []):
-            bid = str(b.get("id") or "")
-            if bid == "null_enum4":
-                b["label"] = "Unauth LDAP sessions"
-                b["title"] = "Unauthenticated LDAP Sessions"
-                b["text"] = (
-                    "Validate anonymous/unauth LDAP session behavior and exposed directory data."
-                )
-            elif bid == "null_smbmap":
-                b["label"] = "SMB null/anon session"
-                b["title"] = "SMB Null/Anonymous Session"
-                b["text"] = (
-                    "Validate SMB null/anonymous session access and reachable share data."
-                )
         map_data["title"] = "Domain Unauth Checklist"
         return st.templates.TemplateResponse(
             "checklist.html",
-            {"request": request, "map_name": "unauthenticated", "map_data": map_data},
+            {
+                "request": request,
+                "map_name": "unauthenticated",
+                "map_data": map_data,
+            },
         )
 
     @router.get("/checklist", response_class=HTMLResponse)
@@ -2072,7 +2119,11 @@ def build(st: AppState, app) -> APIRouter:
         map_data["title"] = "Domain Auth Checklist"
         return st.templates.TemplateResponse(
             "checklist.html",
-            {"request": request, "map_name": "authenticated", "map_data": map_data},
+            {
+                "request": request,
+                "map_name": "authenticated",
+                "map_data": map_data,
+            },
         )
 
     @router.get("/checklist-demo", response_class=HTMLResponse)
@@ -2080,26 +2131,6 @@ def build(st: AppState, app) -> APIRouter:
         with st.db() as s:
             unauth_map = _load_checklist_map(s, "unauthenticated")
             auth_map = _load_checklist_map(s, "authenticated")
-        for n in unauth_map.get("nodes", []):
-            if str(n.get("key") or "") == "sccm_unauth":
-                n["label"] = "SCCM Unauthenticated Vulnerabilities"
-                n["exploit_text"] = (
-                    "Track SCCM servers and validate unauthenticated vulnerability paths."
-                )
-        for b in unauth_map.get("vuln_branches", []):
-            bid = str(b.get("id") or "")
-            if bid == "null_enum4":
-                b["label"] = "Unauth LDAP sessions"
-                b["title"] = "Unauthenticated LDAP Sessions"
-                b["text"] = (
-                    "Validate anonymous/unauth LDAP session behavior and exposed directory data."
-                )
-            elif bid == "null_smbmap":
-                b["label"] = "SMB null/anon session"
-                b["title"] = "SMB Null/Anonymous Session"
-                b["text"] = (
-                    "Validate SMB null/anonymous session access and reachable share data."
-                )
         unauth_map["title"] = "Domain Unauth Checklist"
         auth_map["title"] = "Domain Auth Checklist"
         return st.templates.TemplateResponse(
@@ -2108,6 +2139,7 @@ def build(st: AppState, app) -> APIRouter:
                 "request": request,
                 "unauth_map": unauth_map,
                 "auth_map": auth_map,
+                "edit_enabled": st.edit_enabled,
             },
         )
 
@@ -2243,6 +2275,10 @@ def build(st: AppState, app) -> APIRouter:
 
     @router.get("/checklist/edit", response_class=HTMLResponse)
     def checklist_edit(request: Request, map_name: str = Query("authenticated")):
+        if not st.edit_enabled:
+            raise HTTPException(status_code=404)
+        if map_name not in ("authenticated", "unauthenticated"):
+            raise HTTPException(status_code=400, detail="Unknown map")
         with st.db() as s:
             map_data = _load_checklist_map(s, map_name)
         return st.templates.TemplateResponse(
@@ -2252,6 +2288,10 @@ def build(st: AppState, app) -> APIRouter:
 
     @router.post("/api/checklist-map/{map_name}")
     async def api_checklist_map_save(map_name: str, request: Request):
+        if not st.edit_enabled:
+            raise HTTPException(status_code=404)
+        if map_name not in ("authenticated", "unauthenticated"):
+            raise HTTPException(status_code=400, detail="Unknown map")
         body = await request.json()
         title = (body.get("title") or "").strip() or (
             "Domain Auth Checklist"
@@ -2260,16 +2300,62 @@ def build(st: AppState, app) -> APIRouter:
         )
         phase_label = (body.get("phase_label") or "").strip() or "Enumeration"
         nodes = body.get("nodes") if isinstance(body.get("nodes"), list) else []
+        # Per-box (node-level) button label overrides: keep only non-empty
+        # string values, same sanitization as the map-level labels. A box
+        # without the key (or with it empty) falls back to the map labels.
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            raw_node_labels = node.get("button_labels")
+            if isinstance(raw_node_labels, dict):
+                cleaned_node_labels = {
+                    str(k): str(v).strip()[:100]
+                    for k, v in raw_node_labels.items()
+                    if str(v).strip()
+                }
+                # An empty override is the same as no override, so keep the
+                # stored JSON slim by dropping the key entirely.
+                if cleaned_node_labels:
+                    node["button_labels"] = cleaned_node_labels
+                else:
+                    node.pop("button_labels", None)
+            elif "button_labels" in node:
+                del node["button_labels"]
         edges = body.get("edges") if isinstance(body.get("edges"), list) else []
         vuln_branches = (
             body.get("vuln_branches")
             if isinstance(body.get("vuln_branches"), list)
             else []
         )
-        data_json = json.dumps(
-            {"nodes": nodes, "edges": edges, "vuln_branches": vuln_branches}
-        )
+        raw_labels = body.get("button_labels")
+        button_labels = {
+            str(k): str(v).strip()[:100]
+            for k, v in (raw_labels.items() if isinstance(raw_labels, dict) else [])
+            if str(v).strip()
+        }
         with st.db() as s:
+            payload = {
+                "nodes": nodes,
+                "edges": edges,
+                "vuln_branches": vuln_branches,
+                "button_labels": button_labels,
+            }
+            # Preserve map-level keys the editor does not manage (e.g. the
+            # one-shot migration marker) across a save.
+            existing = s.execute(
+                text("SELECT data_json FROM checklist_maps WHERE map_name = :n"),
+                {"n": map_name},
+            ).fetchone()
+            if existing:
+                try:
+                    existing_data = json.loads(existing[0] or "{}")
+                except (ValueError, TypeError):
+                    existing_data = {}
+                if isinstance(existing_data, dict):
+                    for k, v in existing_data.items():
+                        if k not in payload:
+                            payload[k] = v
+            data_json = json.dumps(payload)
             s.execute(
                 text(
                     "INSERT OR REPLACE INTO checklist_maps(map_name, title, phase_label, data_json, updated_at) "

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>ReconBubble</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg"/>
-  <link rel="stylesheet" href="/static/app.css?v=24"/>
+  <link rel="stylesheet" href="/static/app.css?v=25"/>
 </head>
 <body>
   <header class="topbar">
@@ -90,6 +90,22 @@
         <a href="/users" class="nav-opt-3{% if request.url.path == '/users' %} current{% endif %}">Users</a>
     </nav>
     <div class="topbar-right">
+      {% if scope_alerts|default([]) %}
+      <div class="topbar-warn" id="scopeWarnWrap">
+        <a class="topbar-warn-icon" href="/scope?focus={{ scope_alerts[0].value }}"
+           title="{{ scope_alerts|length }} scope conflict(s) need review">⚠
+          <span class="topbar-warn-count">{{ scope_alerts|length }}</span>
+        </a>
+        <div class="topbar-warn-list" role="menu">
+          {% for a in scope_alerts %}
+          <a href="/scope?focus={{ a.value }}" role="menuitem">
+            <code>{{ a.value }}</code>
+            <span class="topbar-warn-status">{{ "LATER" if a.status == "deferred" else "OPEN" }}</span>
+          </a>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
       <a class="topbar-tools{% if request.url.path == '/tools' %} current{% endif %}" href="/tools">Tools</a>
       <a class="btn" href="/upload">Upload</a>
       <div id="globalJobsIndicator" class="jobs-indicator" hidden role="status" tabindex="0" aria-label="">

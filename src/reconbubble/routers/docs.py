@@ -118,6 +118,57 @@ from ..state import AppState
 def build(st: AppState, app) -> APIRouter:
     router = APIRouter()
 
+    @router.post("/api/doc/create")
+    def api_doc_create(
+        title: str = Form(""),
+        mime: str = Form(""),
+        notes: str = Form(""),
+    ):
+        """Manually add a document entry (metadata only, no stored file).
+
+        A placeholder artifact satisfies the non-nullable Document -> Artifact
+        FK; the detail/preview endpoints already treat an empty stored_path as
+        "no file" (the hub shows "No stored file for this document.").
+        """
+        title = (title or "").strip()
+        if not title:
+            return JSONResponse({"error": "title is required"}, status_code=400)
+        mime = (mime or "").strip()[:128]
+        notes = (notes or "").strip()
+        with st.db() as s:
+            art = Artifact(
+                type="manual",
+                filename=title[:260],
+                stored_path="",
+                sha256="",
+            )
+            s.add(art)
+            s.flush()
+            doc = Document(
+                artifact_id=art.id,
+                title=title[:255],
+                mime=mime,
+                size_bytes=0,
+                sha256="",
+                meta_json="{}",
+                exif_json="",
+            )
+            s.add(doc)
+            s.flush()
+            if notes:
+                s.add(
+                    Note(
+                        object_type="document",
+                        object_id=doc.id,
+                        severity="info",
+                        tags="manual",
+                        body=notes,
+                    )
+                )
+            s.commit()
+            doc_id = doc.id
+        return {"ok": True, "id": doc_id}
+
     @router.get("/api/doc/{doc_id}/detail")
     def api_doc_detail(doc_id: int):
         with st.db() as s:
@@ -149,8 +200,8 @@ def build(st: AppState, app) -> APIRouter:
             "size_bytes": d.size_bytes,
             "sha256": d.sha256 or "",
             "created_at": d.created_at.strftime("%Y-%m-%d %H:%M") if d.created_at else "",
-            "artifact_id": d.artifact_id,
-            "stored_path": art.stored_path if art else "",
+            "artifact_id": d.artifact_id if art and art.stored_path else None,
+            "stored_path": art.stored_path if art and art.stored_path else "",
             "meta": meta,
             "notes": [
                 {

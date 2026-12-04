@@ -121,7 +121,11 @@ def build(st: AppState, app) -> APIRouter:
     def tools_page(request: Request):
         data = st.api_tools()
         groups = []
-        for key, title in (("subdomain", "Subdomain Enumeration"), ("smb", "SMB Tools")):
+        for key, title in (
+            ("subdomain", "Subdomain Enumeration"),
+            ("osint", "OSINT"),
+            ("smb", "SMB Tools"),
+        ):
             items = [t for t in data["tools"] if t.get("category") == key]
             if items:
                 groups.append({"title": title, "tools": items})

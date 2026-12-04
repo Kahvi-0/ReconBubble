@@ -84,10 +84,12 @@ from ..tools import (
     run_tool,
     run_cero,
     run_prowler,
+    run_bbot,
     run_tls_certs,
     run_vhost_socket,
     run_builtin,
     _CERO_DEFAULT_PORTS,
+    _ANSI_RE,
     keys_for_tool,
     parse_tool_config,
     service_key_registry,
@@ -122,6 +124,28 @@ from ..state import AppState
 # batches (asyncio.Semaphore) so large selections finish in reasonable time.
 _VHOST_MAX_SOCKETS = 100
 _VHOST_CONCURRENCY = 4
+
+# Count keys returned by parsers.import_bbot (one per event category).
+# import_bbot returns no "added" key; callers sum these for the total.
+_BBOT_COUNT_KEYS = (
+    "subdomains",
+    "hosts",
+    "services",
+    "urls",
+    "emails",
+    "users",
+    "social",
+    "cloud_items",
+    "buckets",
+    "findings",
+    "notes",
+    "technologies",
+    "web_parameters",
+    "dns_records",
+    "repositories",
+    "ip_ranges",
+    "screenshots",
+)
 
 
 def build(st: AppState, app) -> APIRouter:
@@ -191,6 +215,7 @@ def build(st: AppState, app) -> APIRouter:
                 lines = []
                 for stream in (result.get("raw_error") or "", result.get("raw") or ""):
                     for ln in stream.splitlines():
+                        ln = _ANSI_RE.sub("", ln)
                         if ln.strip():
                             lines.append(f"# log|{ln}")
                 return lines
@@ -383,6 +408,102 @@ def build(st: AppState, app) -> APIRouter:
                         if m:
                             short = re.sub(r"\.(json|txt|csv)$", "", fname)
                             label_bits.append(f"{short} {m.group(1)}")
+                    if label_bits:
+                        job["current_label"] = "Done: " + ", ".join(label_bits)
+                    else:
+                        job["current_label"] = "Done: no data ingested"
+                    if target_errors:
+                        job["current_label"] += " · error (see log)"
+                return
+
+            if spec.name == "bbot":
+                # BBOT is one long multi-module run: `bbot -t <targets>
+                # -o <tmpdir> -om json` writes NDJSON (output.json) into the
+                # temp output dir. Store the NDJSON as an artifact, ingest
+                # it via parsers.import_bbot and keep the captured streams
+                # (ANSI-stripped) as the run log.
+                options = job.get("options") or {}
+                # Options may store presets as a list (new) or a string
+                # (legacy jobs); normalize to a tuple either way.
+                raw_preset = options.get("preset") or ()
+                if isinstance(raw_preset, str):
+                    raw_preset = raw_preset.split()
+                presets = tuple(str(p).strip() for p in raw_preset if str(p).strip())
+                job["current_label"] = (
+                    f"Running {spec.label} against {len(targets)} target(s)..."
+                )
+                job["updated_at"] = datetime.utcnow().isoformat()
+                result = await asyncio.to_thread(
+                    run_bbot,
+                    spec,
+                    targets,
+                    st.ws.bin_dir,
+                    presets,
+                    tuple(options.get("modules") or ()),
+                    keys,
+                )
+                out_dir = Path(result["out_dir"]) if result.get("out_dir") else None
+                ndjson_path = Path(result["ndjson"]) if result.get("ndjson") else None
+                ingest: dict | None = None
+                if ndjson_path is not None and ndjson_path.is_file():
+                    stored = st.ws.store_upload(ndjson_path, prefix="tool_run")
+                    with st.SessionLocal() as s:
+                        art = upsert_artifact(s, "bbot", stored)
+                        last_artifact_id = art.id
+                        ingest = import_bbot(s, art, stored)
+                logs = _log_lines(result)
+                done_added = (
+                    sum(int(ingest.get(k) or 0) for k in _BBOT_COUNT_KEYS)
+                    if ingest
+                    else 0
+                )
+                conflicts = list((ingest or {}).get("conflicts") or [])
+                header = (
+                    f"# tool=bbot targets={','.join(targets)} job={job_id} "
+                    f"ts={datetime.utcnow().isoformat()}"
+                )
+                body = header + "\n"
+                if ingest is not None:
+                    for k in _BBOT_COUNT_KEYS:
+                        body += f"# ingest|{k}: {int(ingest.get(k) or 0)}\n"
+                    for c in conflicts[:25]:
+                        body += f"# conflict|{str(c)[:200]}\n"
+                if not result.get("ok"):
+                    err_text = (result.get("error") or "bbot error").replace("\n", " | ")
+                    target_errors.append(err_text)
+                    body += f"# error=bbot: {err_text[:500]}\n"
+                elif ndjson_path is None:
+                    target_errors.append("bbot produced no NDJSON output")
+                    body += "# error=bbot: no NDJSON output produced\n"
+                body += f"# done found={done_added} added={done_added}\n"
+                if logs:
+                    body += "\n".join(logs) + "\n"
+                log_stored = st.ws.store_text(
+                    body, f"bbot_run_{job_id[:8]}.log", prefix="tool_run"
+                )
+                with st.SessionLocal() as s:
+                    upsert_artifact(s, "bbot_run_log", log_stored)
+                total_found = done_added
+                total_added = total_found
+                if out_dir and out_dir.is_dir():
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                job["found"] = total_found
+                job["added"] = total_added
+                job["skipped"] = len(conflicts)
+                job["artifact_id"] = last_artifact_id
+                if target_errors and total_found == 0:
+                    job["status"] = "failed"
+                    job["error"] = target_errors[0][:500]
+                    job["current_label"] = "Failed"
+                else:
+                    job["status"] = "completed"
+                    job["error"] = ""
+                    label_bits = []
+                    if ingest:
+                        for k in _BBOT_COUNT_KEYS:
+                            v = int(ingest.get(k) or 0)
+                            if v:
+                                label_bits.append(f"{k} {v}")
                     if label_bits:
                         job["current_label"] = "Done: " + ", ".join(label_bits)
                     else:
@@ -986,7 +1107,7 @@ def build(st: AppState, app) -> APIRouter:
         spec = app.state.tools_registry.get(tool)
         if not spec:
             return JSONResponse({"ok": False, "error": "Unknown tool"}, status_code=400)
-        if spec.category != "subdomain":
+        if spec.category not in ("subdomain", "osint"):
             return JSONResponse(
                 {"ok": False, "error": f"{spec.label} is not a runnable recon tool"},
                 status_code=400,
@@ -1169,6 +1290,130 @@ def build(st: AppState, app) -> APIRouter:
                 "targets": [target],
                 "wordlist": wordlist,
                 "options": options,
+                "status": "pending",
+                "current_label": "Queued...",
+                "keys_applied": sorted(st._tool_keys_for(spec.name).keys()),
+                "found": 0,
+                "added": 0,
+                "skipped": 0,
+                "artifact_id": None,
+                "error": "",
+                "created_at": now,
+                "updated_at": now,
+                "finished_at": None,
+            }
+            app.state.tool_jobs[job_id] = job
+            app.state.tool_queue_ids.append(job_id)
+            app.state.tool_queue.put_nowait(job_id)
+            _ensure_tool_worker()
+            return {"ok": True, "job": _tool_public_job(job), "queue_position": _tool_queue_position(job_id)}
+        if spec.name == "bbot":
+            # Multi-target: space/comma separated, 1..20 targets (bbot also
+            # accepts IPs and CIDRs, so no strict FQDN validation).
+            parts = [p for p in target_raw.replace(",", " ").split() if p.strip()]
+            targets: list = []
+            for p in parts:
+                t = p.strip().lower()
+                if t.startswith("-"):
+                    return JSONResponse(
+                        {"ok": False, "error": "invalid target"}, status_code=400
+                    )
+                if len(t) > 253:
+                    return JSONResponse(
+                        {"ok": False, "error": f"target too long: {t[:40]}"},
+                        status_code=400,
+                    )
+                if t not in targets:
+                    targets.append(t)
+            if not targets:
+                return JSONResponse(
+                    {"ok": False, "error": "at least one target is required"},
+                    status_code=400,
+                )
+            if len(targets) > 20:
+                return JSONResponse(
+                    {"ok": False, "error": "too many targets (max 20 per run)"},
+                    status_code=400,
+                )
+            options_raw = body.get("options") or {}
+            if not isinstance(options_raw, dict):
+                return JSONResponse(
+                    {"ok": False, "error": "options must be an object"},
+                    status_code=400,
+                )
+            # Presets: named bbot profiles as a space-separated string or a
+            # list; each becomes its own `-p` flag at run time.
+            raw_presets = options_raw.get("preset") or []
+            if isinstance(raw_presets, str):
+                raw_presets = raw_presets.split()
+            if not isinstance(raw_presets, list):
+                return JSONResponse(
+                    {"ok": False, "error": "preset must be a string or list"},
+                    status_code=400,
+                )
+            presets: list = []
+            for p in raw_presets:
+                p = str(p).strip()
+                if not p:
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", p):
+                    return JSONResponse(
+                        {"ok": False, "error": f"invalid preset name: {p[:40]}"},
+                        status_code=400,
+                    )
+                if p not in presets:
+                    presets.append(p)
+            if len(presets) > 10:
+                return JSONResponse(
+                    {"ok": False, "error": "too many presets (max 10)"},
+                    status_code=400,
+                )
+            raw_modules = options_raw.get("modules") or []
+            if isinstance(raw_modules, str):
+                raw_modules = raw_modules.split()
+            if not isinstance(raw_modules, list):
+                return JSONResponse(
+                    {"ok": False, "error": "modules must be a list"}, status_code=400
+                )
+            modules: list = []
+            for m in raw_modules:
+                m = str(m).strip()
+                if not m:
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", m):
+                    return JSONResponse(
+                        {"ok": False, "error": f"invalid module name: {m[:40]}"},
+                        status_code=400,
+                    )
+                if m not in modules:
+                    modules.append(m)
+            if len(modules) > 30:
+                return JSONResponse(
+                    {"ok": False, "error": "too many modules (max 30)"},
+                    status_code=400,
+                )
+            if not find_tool(spec.name, spec, st.ws.bin_dir):
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": f"{spec.label} is not installed — see the Tools page for install commands.",
+                    },
+                    status_code=400,
+                )
+            _prune_tool_jobs()
+            if len(app.state.tool_queue_ids) >= 5:
+                return JSONResponse(
+                    {"ok": False, "error": "Tool run queue is full (max 5 waiting)"},
+                    status_code=409,
+                )
+            job_id = uuid.uuid4().hex
+            now = datetime.utcnow()
+            job = {
+                "id": job_id,
+                "tool": spec.name,
+                "target": targets[0] if len(targets) == 1 else f"{len(targets)} targets",
+                "targets": targets,
+                "options": {"preset": presets, "modules": modules},
                 "status": "pending",
                 "current_label": "Queued...",
                 "keys_applied": sorted(st._tool_keys_for(spec.name).keys()),

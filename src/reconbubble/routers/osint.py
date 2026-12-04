@@ -7,6 +7,7 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from fastapi import APIRouter, Request, UploadFile, File, Form, Query, Response
+from fastapi.responses import JSONResponse
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 from markupsafe import Markup
 
@@ -24,6 +25,7 @@ from ..models import (
     Artifact,
     ServiceEvidence,
     Document,
+    DnsZoneTransfer,
     Note,
     GlobalNote,
     ScopeItem,
@@ -33,6 +35,7 @@ from ..models import (
     Credential,
     NameItem,
     SocialMedia,
+    SmtpScan,
     WebUrl,
     DomainInfo,
     PasswordSprayService,
@@ -391,6 +394,71 @@ def build(st: AppState, app) -> APIRouter:
             s.delete(e)
             s.commit()
         return {"ok": True}
+
+    @router.post("/api/dns/create")
+    def api_dns_create(
+        domain: str = Form(""),
+        nameserver: str = Form(""),
+        status: str = Form(""),
+    ):
+        """Manually record a zone transfer result (one row per domain+nameserver).
+
+        Mirrors the Prowler import dedupe key; re-adding an existing
+        domain/nameserver pair updates its status instead of duplicating.
+        """
+        domain = (domain or "").strip().lower().rstrip(".")
+        if not domain:
+            return JSONResponse({"error": "domain is required"}, status_code=400)
+        nameserver = (nameserver or "").strip().lower().rstrip(".")
+        status = (status or "").strip()[:64]
+        with st.db() as s:
+            row = s.scalar(
+                select(DnsZoneTransfer).where(
+                    DnsZoneTransfer.domain == domain,
+                    DnsZoneTransfer.nameserver == nameserver,
+                )
+            )
+            if row:
+                row.status = status
+            else:
+                row = DnsZoneTransfer(
+                    domain=domain, nameserver=nameserver, status=status
+                )
+                s.add(row)
+            s.commit()
+            item_id = row.id
+        return {"ok": True, "id": item_id}
+
+    @router.post("/api/smtp/create")
+    def api_smtp_create(
+        mx_host: str = Form(""),
+        vrfy: str = Form(""),
+        expn: str = Form(""),
+        rcpt: str = Form(""),
+    ):
+        """Manually record an SMTP scan result (one row per MX host).
+
+        Mirrors the Prowler import dedupe key; re-adding an existing host
+        updates its VRFY/EXPN/RCPT values instead of duplicating.
+        """
+        mx_host = (mx_host or "").strip().lower().rstrip(".")
+        if not mx_host:
+            return JSONResponse({"error": "MX host is required"}, status_code=400)
+        vrfy = (vrfy or "").strip()[:64]
+        expn = (expn or "").strip()[:64]
+        rcpt = (rcpt or "").strip()[:64]
+        with st.db() as s:
+            row = s.scalar(select(SmtpScan).where(SmtpScan.mx_host == mx_host))
+            if row:
+                row.vrfy = vrfy
+                row.expn = expn
+                row.rcpt = rcpt
+            else:
+                row = SmtpScan(mx_host=mx_host, vrfy=vrfy, expn=expn, rcpt=rcpt)
+                s.add(row)
+            s.commit()
+            item_id = row.id
+        return {"ok": True, "id": item_id}
 
     @router.get("/osint/tools", response_class=HTMLResponse)
     def osint_tools_page(request: Request):

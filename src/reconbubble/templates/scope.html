@@ -21,6 +21,67 @@
 </div>
 {% endif %}
 
+{% if conflicts or ignored_conflicts %}
+<div class="card conflict-card" id="conflictCard">
+  <h2>⚠ Scope conflicts ({{ conflicts|length }})</h2>
+  <p class="muted">The items below are marked both <em>in scope</em> and <em>excluded from scope</em>. Choose how to resolve each one.</p>
+  <table>
+    <thead><tr><th>Value</th><th>Status</th><th>Actions</th></tr></thead>
+    <tbody>
+      {% for c in conflicts %}
+      <tr data-conflict-value="{{ c.value }}">
+        <td><code>{{ c.value }}</code></td>
+        <td>
+          {% if c.status == "deferred" %}<span class="pill outscope">INVESTIGATE LATER</span>
+          {% else %}<span class="pill" style="background:#eab30822; color:#eab308; border:1px solid #eab308;">OPEN</span>{% endif %}
+        </td>
+        <td>
+          <form style="display:inline" action="/scope/conflict/keep-in" method="post">
+            <input type="hidden" name="value" value="{{ c.value }}"/>
+            <button class="btn btn-sm" type="submit" title="Delete the exclusion; the item stays in scope">Keep in scope</button>
+          </form>
+          <form style="display:inline" action="/scope/conflict/keep-out" method="post">
+            <input type="hidden" name="value" value="{{ c.value }}"/>
+            <button class="btn btn-sm" type="submit" title="Delete the in-scope item; the exclusion stays">Keep out of scope</button>
+          </form>
+          <form style="display:inline" action="/scope/conflict/defer" method="post">
+            <input type="hidden" name="value" value="{{ c.value }}"/>
+            <button class="btn btn-sm" type="submit">Investigate later</button>
+          </form>
+          <form style="display:inline" action="/scope/conflict/ignore" method="post">
+            <input type="hidden" name="value" value="{{ c.value }}"/>
+            <button class="btn btn-sm" type="submit">Ignore</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if ignored_conflicts %}
+  <details class="conflict-ignored">
+    <summary style="cursor:pointer; font-weight:600; margin-top:12px;">Ignored ({{ ignored_conflicts|length }})</summary>
+    <table style="margin-top:8px;">
+      <thead><tr><th>Value</th><th>Actions</th></tr></thead>
+      <tbody>
+        {% for c in ignored_conflicts %}
+        <tr>
+          <td><code>{{ c.value }}</code></td>
+          <td>
+            <form style="display:inline" action="/scope/conflict/unignore" method="post">
+              <input type="hidden" name="value" value="{{ c.value }}"/>
+              <button class="btn btn-sm" type="submit">Unignore</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+</div>
+{% endif %}
+
 <p> IP/Subnet: everything on this is in scope unless toggled otherwise</p>
 <p> Domain: By default does not could subdomains. Toggle to enable this. Domains in-scope not associated to
 in-scope IPs will only inscope the domain and not the IP automatically</p>
@@ -303,5 +364,18 @@ in-scope IPs will only inscope the domain and not the IP automatically</p>
       }
     });
   });
+
+  // Scroll to and flash a conflict row when arriving via ?focus=<fqdn>
+  (function () {
+    const focus = new URLSearchParams(location.search).get("focus");
+    if (!focus) return;
+    const norm = focus.trim().toLowerCase().replace(/\.$/, "");
+    const row = document.querySelector('tr[data-conflict-value="' + norm + '"]');
+    if (!row) return;
+    const card = row.closest("#conflictCard");
+    if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+    row.classList.add("conflict-focus");
+    setTimeout(() => row.classList.remove("conflict-focus"), 2500);
+  })();
 </script>
 {% endblock %}

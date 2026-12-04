@@ -54,7 +54,8 @@
       </table>
       <p class="muted" style="margin-top:8px;">
         After installing, reload this page{% if t.category == "subdomain" %} &mdash; or run the tool from the
-        <a href="/subdomains-discovery">Subdomains</a> page (Perimeter menu){% endif %}.
+        <a href="/subdomains-discovery">Subdomains</a> page (Perimeter menu){% elif t.category == "osint" %} &mdash; or run the tool from the
+        <a href="/osint/tools">OSINT Tools</a> page (OSINT menu){% endif %}.
       </p>
     </details>
     {% endif %}
@@ -69,8 +70,8 @@
     Keys are stored once per <strong>service</strong> (e.g. <code>shodan</code>,
     <code>censys</code>) and applied to every tool that uses that service.
     The table shows masked values; use <strong>Show config files</strong> to see
-    the exact <code>api-keys.yaml</code> / <code>provider-config.yaml</code> each
-    tool will receive at run time (with full values).
+    the exact <code>api-keys.yaml</code> / <code>provider-config.yaml</code> /
+    bbot preset each tool will receive at run time (with full values).
   </p>
   <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
     <label>Service
@@ -87,9 +88,10 @@
   <details style="margin-top:14px;">
     <summary>Import from a tool config file</summary>
     <p class="muted" style="margin:8px 0;">
-      Paste a theHarvester <code>api-keys.yaml</code> or a subfinder
-      <code>provider-config.yaml</code>. ReconBubble detects the format, maps each
-      source to its service, and fills in the keys.
+      Paste a theHarvester <code>api-keys.yaml</code>, a subfinder
+      <code>provider-config.yaml</code>, or a bbot config (the
+      <code>modules:</code> section of <code>bbot.yml</code>). ReconBubble detects
+      the format, maps each source to its service, and fills in the keys.
     </p>
     <textarea id="apiKeyImportText" rows="8"
       style="width:100%; box-sizing:border-box; font-family:monospace; font-size:12px;"
@@ -155,7 +157,7 @@
       .map((f) => `<label style="margin-right:10px;">${escHtmlK(f)} <input id="apiKeyField_${escHtmlK(f)}" type="password" placeholder="paste ${escHtmlK(f)}" style="min-width:220px;" autocomplete="off"></label>`)
       .join("");
     const tools = Object.entries(entry.tools || {})
-      .map(([tool, source]) => `${escHtmlK(tool)} <span class="muted">(${escHtmlK(source)})</span>`)
+      .map(([tool, source]) => `${escHtmlK(tool)} <span class="muted">(${escHtmlK(Array.isArray(source) ? source.join(", ") : source)})</span>`)
       .join(", ");
     apiKeyServiceTools.innerHTML = tools ? `Used by: ${tools}` : "";
   }

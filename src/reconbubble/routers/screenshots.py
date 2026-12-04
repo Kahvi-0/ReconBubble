@@ -119,12 +119,84 @@ _SCREENSHOT_BROWSER_DEAD_MARKERS = (
     "browser has been closed",
     "browser closed",
     "connection closed",
+    "target crashed",
 )
 # Recycle the browser context periodically so long batches do not accumulate
 # pages that can exhaust renderer memory.
 _SCREENSHOT_CONTEXT_RECYCLE_EVERY = 25
-# Always passed at launch: avoids the 64MB /dev/shm limit in containers.
-_SCREENSHOT_BASE_LAUNCH_ARGS = ["--disable-dev-shm-usage"]
+# Recycle the entire browser (not just the context) periodically so long
+# batches cannot exhaust memory in the browser process itself.
+_SCREENSHOT_BROWSER_RECYCLE_EVERY = 100
+# Always passed at launch: avoids the 64MB /dev/shm limit in containers and
+# sidesteps GPU-related renderer crashes on machines with flaky drivers.
+_SCREENSHOT_BASE_LAUNCH_ARGS = ["--disable-dev-shm-usage", "--disable-gpu"]
+# Wait this long after a browser crash before retrying, so a memory-starved
+# machine has a chance to recover (an instant retry re-triggers the OOM killer).
+_SCREENSHOT_RESTART_COOLDOWN_S = 2.0
+# Per-scheme watchdog: one scheme attempt (new page -> goto -> title -> delay
+# -> screenshot) must finish within this many seconds plus the user's delay.
+# goto itself is capped at 30 s by Playwright, but page.screenshot() has no
+# Playwright-level timeout and can hang unboundedly on a wedged renderer; the
+# watchdog cancels the attempt and force-restarts the browser instead.
+_SCREENSHOT_SCHEME_TIMEOUT_S = 45.0
+# Pre-launch memory guard: on Linux, if less than this much RAM is available,
+# wait for the machine to recover before spawning Chromium, which would only
+# be OOM-killed. Best-effort; the launch proceeds after the wait budget.
+_SCREENSHOT_MIN_MEM_AVAILABLE_KB = 512 * 1024
+_SCREENSHOT_MEM_WAIT_S = 3.0
+_SCREENSHOT_MEM_WAIT_TRIES = 10
+
+
+def _screenshot_extra_launch_args() -> list[str]:
+    """Extra Chromium launch args from RECONBUBBLE_CHROMIUM_ARGS (space or
+    comma separated), e.g. 'RECONBUBBLE_CHROMIUM_ARGS=--no-sandbox'."""
+    raw = os.environ.get("RECONBUBBLE_CHROMIUM_ARGS", "").strip()
+    if not raw:
+        return []
+    normalized = raw.replace(",", " ")
+    try:
+        return shlex.split(normalized)
+    except ValueError:
+        return normalized.split()
+
+
+def _screenshot_scheme_timeout_s() -> float:
+    """Watchdog budget for one scheme attempt (see _SCREENSHOT_SCHEME_TIMEOUT_S).
+    RECONBUBBLE_SCREENSHOT_SCHEME_TIMEOUT_S overrides it in seconds (min 5)."""
+    raw = os.environ.get("RECONBUBBLE_SCREENSHOT_SCHEME_TIMEOUT_S", "").strip()
+    if not raw:
+        return _SCREENSHOT_SCHEME_TIMEOUT_S
+    try:
+        return max(5.0, float(raw))
+    except ValueError:
+        return _SCREENSHOT_SCHEME_TIMEOUT_S
+
+
+def _screenshot_mem_available_kb() -> int | None:
+    """Available RAM in kB on Linux; None when /proc/meminfo is unavailable."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+async def _screenshot_wait_for_memory(cancel_check=None) -> None:
+    available = _screenshot_mem_available_kb()
+    tries = 0
+    while (
+        available is not None
+        and available < _SCREENSHOT_MIN_MEM_AVAILABLE_KB
+        and tries < _SCREENSHOT_MEM_WAIT_TRIES
+    ):
+        if cancel_check is not None and cancel_check():
+            return
+        await asyncio.sleep(_SCREENSHOT_MEM_WAIT_S)
+        tries += 1
+        available = _screenshot_mem_available_kb()
 
 
 def build(st: AppState, app) -> APIRouter:
@@ -331,6 +403,7 @@ def build(st: AppState, app) -> APIRouter:
             "ok_count": job["ok_count"],
             "failed_count": job["failed_count"],
             "current_label": job["current_label"],
+            "skip_requested": bool(job.get("skip_requested", False)),
             "results": job["results"],
             "error": job["error"],
             "created_at": job["created_at"],
@@ -386,6 +459,8 @@ def build(st: AppState, app) -> APIRouter:
         status_cb=None,
         delay_ms: int = 0,
         cancel_check=None,
+        skip_check=None,
+        skip_clear=None,
     ) -> list[dict]:
         from playwright.async_api import async_playwright
 
@@ -394,10 +469,15 @@ def build(st: AppState, app) -> APIRouter:
 
         async with async_playwright() as p:
             async def start_browser(extra_args: list[str] | None = None):
+                await _screenshot_wait_for_memory(cancel_check)
                 try:
                     browser = await p.chromium.launch(
                         headless=True,
-                        args=[*_SCREENSHOT_BASE_LAUNCH_ARGS, *(extra_args or [])],
+                        args=[
+                            *_SCREENSHOT_BASE_LAUNCH_ARGS,
+                            *_screenshot_extra_launch_args(),
+                            *(extra_args or []),
+                        ],
                         **_screenshot_proxy_options(),
                         **_screenshot_browser_options(),
                     )
@@ -410,8 +490,12 @@ def build(st: AppState, app) -> APIRouter:
                 browser, context = await start_browser(launch_args)
                 batch_results: list[dict] = []
                 targets_since_context = 0
+                targets_since_browser = 0
                 dead_forever = False
                 restart_failed_error = ""
+                # Read once per browser batch so the watchdog budget is stable
+                # for the whole run.
+                scheme_timeout = _screenshot_scheme_timeout_s()
 
                 def _browser_alive() -> bool:
                     try:
@@ -425,13 +509,46 @@ def build(st: AppState, app) -> APIRouter:
                     message = str(exc or "").lower()
                     return any(marker in message for marker in _SCREENSHOT_BROWSER_DEAD_MARKERS)
 
-                async def _restart_browser() -> bool:
+                async def _kill_browser_process() -> None:
+                    """SIGKILL the Chromium process behind the current browser
+                    handle, for a wedged (alive but unresponsive) browser that
+                    will not answer close()."""
+                    if browser is None:
+                        return
+                    proc = None
+                    try:
+                        proc = browser.process
+                    except Exception:
+                        proc = None
+                    if proc is None:
+                        return
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+                    except Exception:
+                        pass
+
+                async def _restart_browser(force: bool = False) -> bool:
                     nonlocal browser, context, dead_forever, restart_failed_error, targets_since_context
+                    nonlocal targets_since_browser
+                    if force:
+                        # A wedged browser may never answer close(); kill the
+                        # process first so the cleanup below cannot hang.
+                        await _kill_browser_process()
+                    closed = True
                     for stale in (context, browser):
+                        if stale is None:
+                            continue
                         try:
-                            await stale.close()
+                            await asyncio.wait_for(stale.close(), timeout=5)
                         except Exception:
-                            pass
+                            closed = False
+                    if not closed:
+                        # close() timed out: the browser is wedged; force-kill it.
+                        await _kill_browser_process()
                     try:
                         browser, context = await start_browser(launch_args)
                     except Exception as e:
@@ -441,6 +558,7 @@ def build(st: AppState, app) -> APIRouter:
                         )
                         return False
                     targets_since_context = 0
+                    targets_since_browser = 0
                     return True
 
                 def _record_result(rec: WebScreenshot, result: dict) -> None:
@@ -450,6 +568,57 @@ def build(st: AppState, app) -> APIRouter:
                     batch_results.append(result)
                     if progress_cb is not None:
                         progress_cb(result)
+
+                async def _capture_scheme_attempt(url: str, filepath: Path) -> tuple[bool, bool]:
+                    """One scheme attempt: new page -> goto -> title -> delay ->
+                    screenshot. Returns (browser_dead, cancelled); success and
+                    error state are written through the enclosing variables.
+                    The page is closed explicitly on every exit path, never in
+                    a finally, so the watchdog's cancellation cannot hang on a
+                    wedged close. On the timeout path the caller force-kills
+                    the whole browser, so the page is deliberately left open."""
+                    nonlocal page, success, http_status, http_title, http_content_length, error
+                    page = await context.new_page()
+                    try:
+                        resp = await page.goto(url, timeout=30000, wait_until="domcontentloaded")
+                        if resp is not None:
+                            http_status = resp.status
+                            headers = resp.headers
+                            content_length_str = headers.get("content-length", "")
+                            http_content_length = int(content_length_str) if content_length_str.isdigit() else 0
+                            try:
+                                http_title = await page.title()
+                            except Exception:
+                                http_title = ""
+                            if delay_ms > 0:
+                                await _screenshot_sleep_cancelable(delay_ms / 1000.0, cancel_check)
+                            if cancel_check is not None and cancel_check():
+                                try:
+                                    await page.close()
+                                except Exception:
+                                    pass
+                                page = None
+                                return (False, True)
+                            await page.screenshot(
+                                path=str(filepath), clip={"x": 0, "y": 0, "width": 1280, "height": 720}
+                            )
+                            success = True
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
+                            page = None
+                        return (False, False)
+                    except Exception as e:
+                        error = str(e)[:255]
+                        dead = _browser_dead_error(e)
+                        if page is not None:
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
+                        page = None
+                        return (dead, False)
 
                 for target in target_list:
                     if cancel_check is not None and cancel_check():
@@ -498,9 +667,10 @@ def build(st: AppState, app) -> APIRouter:
                         continue
 
                     targets_since_context += 1
+                    targets_since_browser += 1
                     if targets_since_context >= _SCREENSHOT_CONTEXT_RECYCLE_EVERY:
                         try:
-                            await context.close()
+                            await asyncio.wait_for(context.close(), timeout=5)
                         except Exception:
                             pass
                         try:
@@ -508,6 +678,26 @@ def build(st: AppState, app) -> APIRouter:
                         except Exception:
                             pass  # the pre-capture check below restarts the browser if it died
                         targets_since_context = 0
+                    if (
+                        targets_since_browser >= _SCREENSHOT_BROWSER_RECYCLE_EVERY
+                        and _browser_alive()
+                    ):
+                        # Periodic full-browser recycle: bounds memory growth in
+                        # the browser process itself over long batches.
+                        for stale in (context, browser):
+                            try:
+                                await asyncio.wait_for(stale.close(), timeout=5)
+                            except Exception:
+                                pass
+                        try:
+                            browser, context = await start_browser(launch_args)
+                        except Exception:
+                            # A failed recycle is not fatal; the pre-capture
+                            # alive check below restarts the browser if it is
+                            # actually dead.
+                            pass
+                        targets_since_context = 0
+                        targets_since_browser = 0
 
                     ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
                     safe_fqdn = fqdn.replace(".", "-")
@@ -532,6 +722,11 @@ def build(st: AppState, app) -> APIRouter:
                     while True:
                         if cancel_check is not None and cancel_check():
                             break
+                        if skip_check is not None and skip_check():
+                            # The user asked to skip the current target; record
+                            # it as a normal failure so completed reaches total.
+                            error = "Skipped by user"
+                            break
                         try_scheme = pending_scheme if pending_scheme is not None else next(schemes, None)
                         if try_scheme is None:
                             break
@@ -544,55 +739,57 @@ def build(st: AppState, app) -> APIRouter:
                             error = "Screenshot browser crashed; attempting restart."
                             dead = True
                         else:
+                            # Watchdog: one scheme attempt must finish within
+                            # this budget (goto is capped at 30 s by Playwright;
+                            # the margin covers title, the user delay, and
+                            # page.screenshot(), which has no Playwright-level
+                            # timeout and can hang unboundedly on a wedged
+                            # renderer).
+                            budget = scheme_timeout + (delay_ms / 1000.0 if delay_ms > 0 else 0.0)
                             try:
-                                page = await context.new_page()
-                                resp = await page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                                if resp is not None:
-                                    http_status = resp.status
-                                    headers = resp.headers
-                                    content_length_str = headers.get("content-length", "")
-                                    http_content_length = int(content_length_str) if content_length_str.isdigit() else 0
-
-                                    try:
-                                        http_title = await page.title()
-                                    except Exception:
-                                        http_title = ""
-
-                                    if delay_ms > 0:
-                                        await _screenshot_sleep_cancelable(delay_ms / 1000.0, cancel_check)
-                                    if cancel_check is not None and cancel_check():
-                                        try:
-                                            await page.close()
-                                        except Exception:
-                                            pass
-                                        page = None
-                                        break
-
-                                    await page.screenshot(path=str(filepath), clip={"x": 0, "y": 0, "width": 1280, "height": 720})
-                                    success = True
-                                    await page.close()
-                                    page = None
+                                dead, cancelled = await asyncio.wait_for(
+                                    _capture_scheme_attempt(url, filepath),
+                                    timeout=budget,
+                                )
+                                if cancelled:
                                     break
-                            except Exception as e:
-                                error = str(e)[:255]
-                                dead = _browser_dead_error(e)
-                                if page is not None:
-                                    try:
-                                        await page.close()
-                                    except Exception:
-                                        pass
+                            except asyncio.TimeoutError:
+                                # The renderer is wedged (alive but
+                                # unresponsive): the page is unusable and the
+                                # browser is force-killed by the restart below.
+                                # Do NOT try to close the page here (a hung
+                                # close would hang the watchdog's own cleanup).
+                                dead = True
+                                error = (
+                                    f"Capture timed out after {int(budget)}s (page hung); "
+                                    f"restarting browser"
+                                )
 
                         if success:
                             break
                         if dead:
-                            # The browser process died: restart it and retry the
-                            # same scheme once. If the restart itself fails, stop
-                            # the batch (remaining targets are recorded below).
+                            # The browser process died or wedged: restart it
+                            # and retry the same scheme once. If the restart
+                            # itself fails, stop the batch (remaining targets
+                            # are recorded below).
                             if restarts_used >= 1:
-                                error = "Screenshot browser crashed repeatedly during this batch."
+                                if "timed out" in error:
+                                    # Keep the watchdog message so the error
+                                    # log shows this was a hang, not a crash.
+                                    error = (
+                                        f"Screenshot page hung repeatedly during this batch "
+                                        f"({error[:160]})"
+                                    )
+                                else:
+                                    error = "Screenshot browser crashed repeatedly during this batch."
                                 break
                             restarts_used += 1
-                            if await _restart_browser():
+                            # Brief cooldown: if the machine is out of memory,
+                            # an instant retry just re-triggers the OOM killer.
+                            await _screenshot_sleep_cancelable(
+                                _SCREENSHOT_RESTART_COOLDOWN_S, cancel_check
+                            )
+                            if await _restart_browser(force=True):
                                 # The error above came from the dead browser; the
                                 # retry runs against a fresh one, so start clean.
                                 error = ""
@@ -636,12 +833,23 @@ def build(st: AppState, app) -> APIRouter:
                             "error": error,
                         },
                     )
+                    if skip_check is not None and skip_check() and skip_clear is not None:
+                        # The skip was consumed by this target; re-arm so it
+                        # does not bleed into the next one.
+                        skip_clear()
 
+                closed = True
                 for stale in (context, browser):
+                    if stale is None:
+                        continue
                     try:
-                        await stale.close()
+                        await asyncio.wait_for(stale.close(), timeout=5)
                     except Exception:
-                        pass
+                        closed = False
+                if not closed:
+                    # The browser is wedged: make sure the process cannot
+                    # linger after the job ends.
+                    await _kill_browser_process()
                 return batch_results
 
             auto_targets = [t for t in clean_targets if not t["ip"]]
@@ -694,6 +902,8 @@ def build(st: AppState, app) -> APIRouter:
                 status_cb,
                 delay_ms=job.get("delay_ms", 0),
                 cancel_check=lambda: bool(job.get("cancel_requested", False)),
+                skip_check=lambda: bool(job.get("skip_requested", False)),
+                skip_clear=lambda: job.update({"skip_requested": False}),
             )
             job["status"] = "cancelled" if job.get("cancel_requested") else "completed"
             job["error"] = ""
@@ -760,6 +970,7 @@ def build(st: AppState, app) -> APIRouter:
             "targets": clean_targets,
             "delay_ms": delay_ms,
             "cancel_requested": False,
+            "skip_requested": False,
             "status": "pending",
             "total": len(clean_targets),
             "completed": 0,
@@ -831,6 +1042,25 @@ def build(st: AppState, app) -> APIRouter:
             job["finished_at"] = datetime.utcnow()
             if job_id in app.state.screenshot_queue_ids:
                 app.state.screenshot_queue_ids.remove(job_id)
+        job["updated_at"] = datetime.utcnow().isoformat()
+        return {
+            "ok": True,
+            "job": _screenshot_public_job(
+                job,
+                queue_position=len(app.state.screenshot_queue_ids),
+                queued_count=_screenshot_pending_count(),
+            ),
+        }
+
+    @router.post("/api/screenshot/jobs/{job_id}/skip")
+    def api_screenshot_skip_job(job_id: str):
+        _prune_screenshot_jobs()
+        job = app.state.screenshot_jobs.get(job_id)
+        if not job:
+            return JSONResponse({"ok": False, "error": "Screenshot job not found"}, status_code=404)
+        if job["status"] != "running":
+            return JSONResponse({"ok": False, "error": "Screenshot job is not running"}, status_code=409)
+        job["skip_requested"] = True
         job["updated_at"] = datetime.utcnow().isoformat()
         return {
             "ok": True,

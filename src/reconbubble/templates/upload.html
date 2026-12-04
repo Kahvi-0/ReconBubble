@@ -43,9 +43,9 @@
   </select>
 
   <div id="formatHint" style="display:none; margin-top:10px;">
-    <label>Example input format</label>
+    <label id="formatHintLabel">Example input format</label>
     <pre id="formatHintPre" style="margin:0; padding:10px; background:#7a8a9e; border:1px solid #555e66; border-radius:6px; color:#000; font-size:12px; overflow-x:auto; white-space:pre;"></pre>
-    <p class="muted" style="font-size:11px; margin:6px 0 0;">One entry per line. Lines starting with # are ignored.</p>
+    <p class="muted" id="formatHintNote" style="font-size:11px; margin:6px 0 0;">One entry per line. Lines starting with # are ignored.</p>
   </div>
 
   <div id="smbUserField" style="display:none; margin-top:10px;">
@@ -163,17 +163,37 @@ const formatHints = {
     "jsmith:P@ssw0rd1",
     "CORP\\jsmith:P@ssw0rd1",
     "CORP/jsmith:P@ssw0rd1"
+  ].join("\n"),
+  smb_shares: [
+    "# Generate the report — targets.txt holds one IP or hostname per line:",
+    "smbmap -u jsmith -p 'P@ssw0rd1' -d CORP --host-file targets.txt",
+    "# (single host instead of a list: smbmap -u jsmith -p 'P@ssw0rd1' -d CORP 10.10.10.10)",
+    "",
+    "# Then paste the full output here, e.g.:",
+    "[+] IP: 10.10.10.10:445\tName: 10.10.10.10\tStatus: 127-0x0 (Domain: CORP)",
+    "\tDisk\tPermissions\tComment",
+    "\t----\t-----------\t-------",
+    "\tIPC$\t[RW]\tRemote IPC",
+    "\tC$\t[ND]\tDefault share",
+    "\tNETLOGON\t[RO]\tNetwork Logon Service"
   ].join("\n")
 };
 
 function updateFormatHint() {
   const hint = document.getElementById('formatHint');
   const pre = document.getElementById('formatHintPre');
+  const label = document.getElementById('formatHintLabel');
+  const note = document.getElementById('formatHintNote');
   if (!hint || !pre) return;
+  const smbmap = kindSelect.value === 'smb_shares';
   const text = formatHints[kindSelect.value];
   if (text) {
     pre.textContent = text;
     hint.style.display = '';
+    if (label) label.textContent = smbmap ? 'How to run smbmap + example output' : 'Example input format';
+    if (note) note.textContent = smbmap
+      ? 'Assign the import to the user whose credentials smbmap used. Lines starting with # are ignored on parse.'
+      : 'One entry per line. Lines starting with # are ignored.';
   } else {
     hint.style.display = 'none';
   }

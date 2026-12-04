@@ -6,11 +6,22 @@
 </div>
 
 <div class="card" style="margin-bottom:20px;">
-  <label class="toggle-switch" style="margin:0;">
-    <input type="checkbox" id="showOut" {% if show_out==1 %}checked{% endif %}/>
-    <span class="toggle-slider"></span>
-  </label>
-  <span class="filter-label" style="font-size:13px;">Show out-of-scope subdomains</span>
+  <div style="display:flex;flex-direction:column;gap:8px;">
+    <div style="display:flex;align-items:center;gap:8px;">
+      <label class="toggle-switch" style="margin:0;">
+        <input type="checkbox" id="showOut" {% if show_out==1 %}checked{% endif %}/>
+        <span class="toggle-slider"></span>
+      </label>
+      <span class="filter-label" style="font-size:13px;">Show out-of-scope subdomains</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;">
+      <label class="toggle-switch" style="margin:0;">
+        <input type="checkbox" id="showAllSubs" {% if show_all==1 %}checked{% endif %}/>
+        <span class="toggle-slider"></span>
+      </label>
+      <span class="filter-label" style="font-size:13px;">Show all subdomains <span class="muted">(incl. ones without web ports or URLs)</span></span>
+    </div>
+  </div>
   <div style="display:flex;align-items:center;gap:12px;margin-top:12px;">
     <button class="btn" id="btnCaptureScreenshots" type="button">📸 Capture Screenshots</button>
     <label class="checkbox-label">
@@ -26,6 +37,7 @@
   </div>
   <p id="screenshotProgressText" class="muted">Preparing...</p>
   <button class="btn" id="btnCancelScreenshot" style="display:none;margin-top:8px;">✕ Cancel capture</button>
+  <button class="btn" id="btnSkipScreenshot" style="display:none;margin-top:8px;">⏭ Skip current</button>
 </div>
 <div id="screenshotBrowserWarning" class="hidden" style="margin:12px 0;padding:10px 12px;border:1px solid #ffb35c;background:#fff7ed;color:#9a3412;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;"></div>
 <details id="screenshotErrorLog" class="hidden" style="margin:12px 0;">
@@ -60,7 +72,7 @@
       {% endif %}
     </summary>
     <table style="margin-top:8px;">
-      <thead><tr><th style="width:60px;font-size:11px;" data-nosort>Complete</th><th style="width:70px;font-size:11px;" data-nosort>In Progress</th><th style="width:45px;font-size:11px;" data-nosort>WAF</th><th>{% if domain == '_standalone_ips' %}IP{% else %}Subdomain{% endif %}</th><th>Resolved IPs</th><th>HTTP/HTTPS Ports</th><th>URLs</th></tr></thead>
+      <thead><tr><th style="width:60px;font-size:11px;" data-nosort>Complete</th><th style="width:70px;font-size:11px;" data-nosort>In Progress</th><th style="width:45px;font-size:11px;" data-nosort>WAF</th><th>{% if domain == '_standalone_ips' %}IP{% else %}Subdomain{% endif %}</th><th style="width:70px;font-size:11px;" data-nosort>📷</th><th>Resolved IPs</th><th>HTTP/HTTPS Ports</th><th>Tech</th><th>URLs</th></tr></thead>
       <tbody>
           {% for s in subs %}
           {% set url_count = s.url_count | default(0) %}
@@ -78,6 +90,13 @@
            <td><span class="standalone-ip-row"><span class="scope-dot {% if s.in_scope %}in{% else %}out{% endif %}" title="{% if s.in_scope %}In-scope{% else %}Out-of-scope{% endif %}">●</span><a href="#" class="sub-link" data-fqdn="{{ s.fqdn }}">{{ s.fqdn }}</a>{% if s.sensitive %}<span class="sensitive-banner">Sensitive</span>{% endif %}</span></td>
              <td>{% if s.ips %}{% for ip in s.ips %}{% if show_out == 1 or ip in s.in_scope_ips %}<span class="ip-with-scope"><span class="scope-dot {% if ip in s.in_scope_ips %}in{% else %}out{% endif %}" title="{% if ip in s.in_scope_ips %}In-scope{% else %}Out-of-scope{% endif %}">●</span><code class="ip-chip">{{ ip }}</code>{% if ip in prowl_ips %}<span class="prowler-badge" title="IP reported by Prowler scan">P</span>{% endif %}</span>{% if ip in s.sensitive_ips %}<span class="sensitive-banner">Sensitive</span>{% endif %}<br/>{% endif %}{% endfor %}{% else %}<span class="muted">-</span>{% endif %}</td>
            {% endif %}
+            <td class="shot-cell">
+              {% if s.shot %}
+              <img class="shot-thumb" src="/screenshots/{{ s.shot.path | urlencode }}" loading="lazy" alt="screenshot for {{ s.fqdn }}" data-shot-path="{{ s.shot.path }}" data-shot-fqdn="{{ s.fqdn }}" data-shot-url="{{ s.shot.url or '' }}" data-shot-scheme="{{ s.shot.scheme }}" data-shot-port="{{ s.shot.port }}" data-shot-status="{{ s.shot.http_status }}" data-shot-title="{{ s.shot.http_title or '' }}" data-shot-created="{{ s.shot.created_at or '' }}"/>
+              {% else %}
+              <span class="shot-none" title="No screenshot captured">📷</span>
+              {% endif %}
+            </td>
              <td>
                {% if s.port_chips %}
                  {% for chip in s.port_chips %}
@@ -87,6 +106,13 @@
                  <span class="muted">-</span>
                {% endif %}
              </td>
+            <td class="tech-cell">
+              {% if s.techs %}{% for t in s.techs %}<span class="tech-chip" title="{{ t }}">{{ t }}</span>
+              {% endfor %}
+              {% else %}
+              <span class="muted">-</span>
+              {% endif %}
+            </td>
             {% if has_urls %}
            <td style="white-space:nowrap;">
              <button class="btn btn-sm url-toggle" data-fqdn="{{ s.fqdn }}" data-count="{{ url_count }}" data-target="{{ url_id }}" onclick="toggleUrls(this)">URLs ({{ url_count }})</button>
@@ -97,7 +123,7 @@
          </tr>
          {% if has_urls %}
          <tr class="url-row" id="{{ url_id }}-row" style="display:none;">
-           <td colspan="7">
+           <td colspan="9">
              <details class="url-details" id="{{ url_id }}">
                <summary><strong>🌐 URLs ({{ url_count }})</strong></summary>
                <div class="url-status muted" id="{{ url_id }}-status">Loading URLs...</div>
@@ -115,7 +141,11 @@
   </details>
   {% endfor %}
   {% else %}
+    {% if show_all == 1 %}
   <p class="muted">No subdomains found.</p>
+    {% else %}
+  <p class="muted">No web apps found yet — import a port scan (web ports detected from headers, script output, or TLS certs) or wait for crawled URLs to populate this page. Enable <strong>Show all subdomains</strong> to see the full subdomain inventory.</p>
+    {% endif %}
   {% endif %}
 </div>
 
@@ -124,6 +154,68 @@
   <p id="screenshotViewStatus" class="muted">Loading...</p>
   <div id="screenshotGrid" class="shot-grid"></div>
 </div>
+
+<div id="shotLightbox" class="shot-lightbox hidden" role="dialog" aria-modal="true" aria-label="Screenshot viewer">
+  <div class="shot-lightbox-panel">
+    <div class="shot-lightbox-head">
+      <span id="shotLightboxFqdn" class="standalone-ip"></span>
+      <button id="shotLightboxClose" type="button" class="shot-lightbox-close" title="Close (Esc)">✕</button>
+    </div>
+    <img id="shotLightboxImg" alt="screenshot"/>
+    <div class="shot-lightbox-meta" id="shotLightboxMeta"></div>
+  </div>
+</div>
+
+<script>
+  (function () {
+    const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    const fmtWhen = (raw) => {
+      if (!raw) return "";
+      const d = new Date(/Z|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : raw + "Z");
+      return isNaN(d.getTime()) ? "" : d.toLocaleString();
+    };
+    const box = document.getElementById("shotLightbox");
+    if (!box) return;
+    const img = document.getElementById("shotLightboxImg");
+    const fqdnEl = document.getElementById("shotLightboxFqdn");
+    const meta = document.getElementById("shotLightboxMeta");
+    const close = () => {
+      box.classList.add("hidden");
+      img.removeAttribute("src");
+      document.body.style.overflow = "";
+    };
+    const open = (thumb) => {
+      const d = thumb.dataset;
+      img.src = "/screenshots/" + encodeURIComponent(d.shotPath || "");
+      img.alt = "screenshot for " + (d.shotFqdn || "");
+      fqdnEl.textContent = d.shotFqdn || "";
+      const bits = [];
+      if (d.shotUrl) bits.push(`<a href="${esc(d.shotUrl)}" target="_blank" rel="noopener noreferrer">${esc(d.shotUrl)}</a>`);
+      if (d.shotStatus) bits.push(`HTTP ${esc(d.shotStatus)}`);
+      if (d.shotTitle) bits.push(esc(d.shotTitle));
+      const when = fmtWhen(d.shotCreated);
+      if (when) bits.push(`<span class="muted">captured ${esc(when)}</span>`);
+      meta.innerHTML = bits.join(" · ");
+      box.classList.remove("hidden");
+      document.body.style.overflow = "hidden";
+    };
+    document.addEventListener("click", (ev) => {
+      const thumb = ev.target.closest ? ev.target.closest(".shot-thumb") : null;
+      if (thumb) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        open(thumb);
+        return;
+      }
+      if (ev.target === box) close();
+    });
+    const closeBtn = document.getElementById("shotLightboxClose");
+    if (closeBtn) closeBtn.addEventListener("click", close);
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !box.classList.contains("hidden")) close();
+    });
+  })();
+</script>
 
 <aside id="rdapModal" class="svc-drawer" aria-label="Domain info">
   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; gap:12px;">
@@ -202,6 +294,21 @@
 .shot-urlbar a:hover { text-decoration: underline; }
 .shot-label { padding: 6px 8px 2px; font-size: 13px; word-break: break-all; display: flex; align-items: center; gap: 6px; }
 .shot-meta { padding: 0 8px 7px; font-size: 11px; }
+.shot-cell { text-align: center; vertical-align: middle; }
+.shot-thumb { width: 110px; height: 62px; object-fit: cover; object-position: top center; display: block; background: #111; border: 1px solid rgba(74,158,255,0.4); border-radius: 4px; cursor: zoom-in; }
+.shot-thumb:hover { border-color: #4a9eff; }
+.shot-none { display: inline-block; width: 110px; height: 62px; line-height: 62px; border: 1px dashed rgba(255,255,255,0.18); border-radius: 4px; font-size: 18px; opacity: 0.45; }
+.tech-cell { max-width: 260px; vertical-align: middle; }
+.tech-chip { display: inline-block; margin: 0 4px 3px 0; padding: 1px 7px; border-radius: 10px; border: 1px solid rgba(74,158,255,0.35); background: rgba(74,158,255,0.08); font-size: 11px; color: #cfe1ff; white-space: nowrap; }
+.shot-lightbox { position: fixed; inset: 0; z-index: 1000; background: rgba(4,6,10,0.82); display: flex; align-items: center; justify-content: center; padding: 24px; }
+.shot-lightbox-panel { max-width: min(1100px, 94vw); max-height: 92vh; display: flex; flex-direction: column; background: #11141b; border: 1px solid rgba(74,158,255,0.45); border-radius: 8px; box-shadow: 0 18px 60px rgba(0,0,0,0.6); }
+.shot-lightbox-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid rgba(74,158,255,0.25); font-size: 12px; }
+.shot-lightbox-close { margin-left: auto; background: transparent; border: 1px solid rgba(255,255,255,0.25); color: #ddd; border-radius: 5px; width: 26px; height: 26px; cursor: pointer; font-size: 14px; line-height: 1; }
+.shot-lightbox-close:hover { border-color: #4a9eff; color: #fff; }
+#shotLightboxImg { width: 100%; max-height: 70vh; object-fit: contain; background: #000; display: block; }
+.shot-lightbox-meta { padding: 10px 12px; font-size: 12px; border-top: 1px solid rgba(74,158,255,0.2); color: #cfe1ff; }
+.shot-lightbox-meta a { color: #4a9eff; text-decoration: none; word-break: break-all; }
+.shot-lightbox-meta a:hover { text-decoration: underline; }
 </style>
 
 <script>
@@ -222,6 +329,13 @@
     showOut && showOut.addEventListener("change", () => {
       const u = new URL(window.location.href);
       u.searchParams.set("show_out", showOut.checked ? "1" : "0");
+      window.location.href = u.toString();
+    });
+
+    const showAllSubs = document.getElementById("showAllSubs");
+    showAllSubs && showAllSubs.addEventListener("change", () => {
+      const u = new URL(window.location.href);
+      u.searchParams.set("show_all", showAllSubs.checked ? "1" : "0");
       window.location.href = u.toString();
     });
 
@@ -433,9 +547,13 @@
     const progressBar = document.getElementById("screenshotProgressBar");
     const progressText = document.getElementById("screenshotProgressText");
     const btnCancelShot = document.getElementById("btnCancelScreenshot");
+    const btnSkipShot = document.getElementById("btnSkipScreenshot");
     const delayInput = document.getElementById("screenshotDelaySec");
     let screenshotActiveJobId = null;
     let screenshotCancelSent = false;
+    let screenshotSkipSent = false;
+    let screenshotJobSawActive = false;
+    let screenshotReloadScheduled = false;
 
     const errorLog = document.getElementById("screenshotErrorLog");
     const errorList = document.getElementById("screenshotErrorList");
@@ -492,13 +610,22 @@
       } else if (job.status === "completed") {
         progressText.textContent = `Done! ${job.ok_count}/${job.total} succeeded.`;
         if (activeView === "screenshots") loadScreenshotView();
+        else if (activeView === "table" && screenshotJobSawActive && !screenshotReloadScheduled) {
+          screenshotReloadScheduled = true;
+          setTimeout(() => window.location.reload(), 1200);
+        }
       } else if (job.status === "failed") {
         progressText.textContent = `Error: ${job.error || "Screenshot job failed"}`;
       } else if (job.status === "cancelled") {
         progressText.textContent = `Cancelled — ${job.completed}/${job.total} captured.`;
         if (activeView === "screenshots") loadScreenshotView();
+        else if (activeView === "table" && screenshotJobSawActive && !screenshotReloadScheduled) {
+          screenshotReloadScheduled = true;
+          setTimeout(() => window.location.reload(), 1200);
+        }
       }
       if (job.status === "pending" || job.status === "running") {
+        screenshotJobSawActive = true;
         screenshotActiveJobId = job.id;
         if (btnCancelShot) {
           btnCancelShot.style.display = "";
@@ -507,13 +634,29 @@
             btnCancelShot.textContent = "✕ Cancel capture";
           }
         }
+        if (btnSkipShot) {
+          // Skip only makes sense once a target is actually being captured;
+          // re-arm whenever the backend has consumed the flag.
+          btnSkipShot.style.display = job.status === "running" ? "" : "none";
+          if (!job.skip_requested) {
+            screenshotSkipSent = false;
+            btnSkipShot.disabled = false;
+            btnSkipShot.textContent = "⏭ Skip current";
+          }
+        }
       } else {
         screenshotActiveJobId = null;
         screenshotCancelSent = false;
+        screenshotSkipSent = false;
         if (btnCancelShot) {
           btnCancelShot.style.display = "none";
           btnCancelShot.disabled = false;
           btnCancelShot.textContent = "✕ Cancel capture";
+        }
+        if (btnSkipShot) {
+          btnSkipShot.style.display = "none";
+          btnSkipShot.disabled = false;
+          btnSkipShot.textContent = "⏭ Skip current";
         }
       }
       renderScreenshotErrors(job.results);
@@ -852,6 +995,26 @@
           if (progressText) progressText.textContent = `Error: ${e.message}`;
           btnCancelShot.disabled = false;
           btnCancelShot.textContent = "✕ Cancel capture";
+        }
+      });
+    }
+
+    if (btnSkipShot) {
+      btnSkipShot.addEventListener("click", async () => {
+        if (!screenshotActiveJobId) return;
+        const jobId = screenshotActiveJobId;
+        screenshotSkipSent = true;
+        btnSkipShot.disabled = true;
+        btnSkipShot.textContent = "⏭ Skipping...";
+        try {
+          const resp = await fetch(`/api/screenshot/jobs/${encodeURIComponent(jobId)}/skip`, { method: "POST" });
+          const data = await resp.json();
+          if (!data.ok) throw new Error(data.error || "Could not skip current target");
+          if (data.job) updateScreenshotProgressFromJob(data.job);
+        } catch (e) {
+          screenshotSkipSent = false;
+          btnSkipShot.disabled = false;
+          btnSkipShot.textContent = "⏭ Skip current";
         }
       });
     }

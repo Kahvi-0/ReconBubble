@@ -1,5 +1,61 @@
 {% extends "base.html" %}
 {% block content %}
+{% macro asset_row(r) -%}
+<tr
+  class="{% if r.complete==1 %}row-complete{% elif r.inprogress==1 %}row-inprogress{% endif %} asset-row"
+  data-complete="{{ 1 if r.complete==1 else 0 }}"
+  data-svc-count="{{ r.svc_count }}"
+  data-in-scope="{{ 1 if r.in_scope else 0 }}"
+  data-tag="{{ r.tag or '' }}"
+  data-id="{{ r.id }}"
+  data-ip="{{ r.ip }}"
+  data-hostname="{{ r.hostname or '' }}"
+  data-topo-node-id="{{ topology_asset_node_ids.get(r.id|string, '') }}"
+>
+  <td><input type="checkbox" class="completeHost" data-host-id="{{ r.id }}" {% if r.complete==1 %}checked{% endif %} /></td>
+  <td><input type="checkbox" class="inprogressHost" data-host-id="{{ r.id }}" {% if r.inprogress==1 %}checked{% endif %} {% if r.complete==1 %}disabled{% endif %} /></td>
+  <td><input type="checkbox" class="wafHost" data-host-id="{{ r.id }}" {% if r.waf==1 %}checked{% endif %} /></td>
+  <td>
+    <span class="scope-dot {% if r.ip_in_scope %}in{% else %}out{% endif %}" title="IP scope: {% if r.ip_in_scope %}IN{% else %}OUT{% endif %}">●</span>
+    <a href="#" data-open-host="{{ r.id }}">{{ r.ip }}</a>
+    {% if r.sensitive %}<span class="sensitive-banner">Sensitive</span>{% endif %}
+  </td>
+  <td>{{ r.hostname }}</td>
+  <td>{{ r.svc_count }}</td>
+  <td>
+    <details>
+      {% set visible_domains = r.domains if show_out == 1 else (r.domains | selectattr('in_scope') | list) %}
+      {% set visible_in_scope = visible_domains | selectattr('in_scope') | list | length %}
+      {% set visible_total = visible_domains | length %}
+      <summary class="muted asset-domain-summary" data-in-scope="{{ visible_in_scope }}" data-total="{{ visible_total }}">show ({{ visible_in_scope }}{% if visible_total > visible_in_scope %} / {{ visible_total }}{% endif %})</summary>
+      {% if visible_domains %}
+        <ul class="miniList">
+          {% for d in visible_domains %}
+          <li class="asset-domain-item" data-in-scope="{{ 1 if d.in_scope else 0 }}">
+          <span class="scope-dot {% if d.in_scope %}in{% else %}out{% endif %}" title="Domain scope: {% if d.in_scope %}IN{% else %}OUT{% endif %}">●</span>
+          <code>{{ d.fqdn }}</code>
+          {% if d.sensitive %}<span class="sensitive-banner">Sensitive</span>{% endif %}
+        </li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <span class="muted">none</span>
+      {% endif %}
+    </details>
+  </td>
+  <td>{% if r.id|string in compromised_asset_ids %}<span class="topo-badge compromised">Compromised</span>{% endif %}</td>
+  <td>{{ r.tag or '' }}</td>
+  <td style="padding-left:0px;">
+    <div class="cred-actions">
+      <button class="cred-action-btn topo-btn" data-asset-id="{{ r.id }}" data-topo-node-id="{{ topology_asset_node_ids.get(r.id|string, '') }}" data-asset-ip="{{ r.ip }}" data-asset-hostname="{{ r.hostname or '' }}" title="Add to Topology">+</button>
+      <button class="cred-action-btn del" data-del="{{ r.id }}" title="Delete">&#10005;</button>
+    </div>
+  </td>
+</tr>
+{%- endmacro %}
+{% macro asset_table_head() -%}
+<thead><tr><th>Complete</th><th>In Progress</th><th>WAF</th><th>IP</th><th>Hostname</th><th># Services</th><th>Domains</th><th>Compromised</th><th>Tag</th><th style="width:60px;padding-left:0px;"></th></tr></thead>
+{%- endmacro %}
 <div class="card assets-toolbar">
   <span class="toolbar-toggle">
     <label class="toggle-switch">
@@ -45,6 +101,8 @@
   <button class="btn" id="createAssetBtn" type="button">Create asset</button>
 </div>
 
+<div id="assetStats">
+{% if not search_active %}
 <div class="card">
   <h2>In-Scope Assets by Subnet</h2>
   <p class="muted">Total in-scope assets: <strong>{{ in_scope_total }}</strong></p>
@@ -67,72 +125,47 @@
     <p class="muted">No scoped subnet statistics yet.</p>
   {% endif %}
 </div>
+{% endif %}
+</div>
 
 <div class="card" style="margin-top:16px; display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
-  <label for="assetSearch" class="filter-label" style="margin:0;">Search IP / hostname</label>
-  <input type="search" id="assetSearch" class="toolbar-search" placeholder="e.g. 10.0.1 or web01" style="max-width:420px;" />
+  <label for="assetSearch" class="filter-label" style="margin:0;">Search IP / hostname / subdomain</label>
+  <input type="search" id="assetSearch" class="toolbar-search" placeholder="e.g. 10.0.1, web01 or unraid.lan" style="max-width:420px;" {% if search_q %}value="{{ search_q }}"{% endif %} />
+  <span id="assetSearchMeta" style="display:flex;align-items:center;gap:12px;">
+    {% if search_active %}
+    <span class="muted">{{ search_rows|length }} match{{ "es" if search_rows|length != 1 }}</span>
+    <a class="btn" style="padding:4px 12px;text-decoration:none;" href="{{ request.url.path }}{{ clear_search_url() }}">Clear search</a>
+    {% endif %}
+  </span>
 </div>
-<div id="assetNoSearchMatches" class="card" style="display:none;"><p class="muted">No assets match your search.</p></div>
 
+<div id="assetResults">
+{% if search_active %}
+<div class="card">
+  <h2>Search results</h2>
+  {% if search_rows %}
+  <table>
+    {{ asset_table_head() }}
+    <tbody>
+      {% for r in search_rows %}
+      {{ asset_row(r) }}
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No assets match your search.</p>
+  {% endif %}
+</div>
+{% else %}
 {% for subnet, rows in grouped.items() %}
 <div class="card">
   <details class="asset-subnet-group" open>
     <summary><strong>{{ subnet }}</strong> <span class="muted">({{ rows|length }} assets)</span></summary>
     <table>
-      <thead><tr><th>Complete</th><th>In Progress</th><th>WAF</th><th>IP</th><th>Hostname</th><th># Services</th><th>Domains</th><th>Compromised</th><th>Tag</th><th style="width:60px;padding-left:0px;"></th></tr></thead>
+      {{ asset_table_head() }}
       <tbody>
         {% for r in rows %}
-          <tr
-            class="{% if r.complete==1 %}row-complete{% elif r.inprogress==1 %}row-inprogress{% endif %} asset-row"
-            data-complete="{{ 1 if r.complete==1 else 0 }}"
-            data-svc-count="{{ r.svc_count }}"
-            data-in-scope="{{ 1 if r.in_scope else 0 }}"
-            data-tag="{{ r.tag or '' }}"
-            data-id="{{ r.id }}"
-            data-ip="{{ r.ip }}"
-            data-hostname="{{ r.hostname or '' }}"
-            data-topo-node-id="{{ topology_asset_node_ids.get(r.id|string, '') }}"
-          >
-            <td><input type="checkbox" class="completeHost" data-host-id="{{ r.id }}" {% if r.complete==1 %}checked{% endif %} /></td>
-            <td><input type="checkbox" class="inprogressHost" data-host-id="{{ r.id }}" {% if r.inprogress==1 %}checked{% endif %} {% if r.complete==1 %}disabled{% endif %} /></td>
-            <td><input type="checkbox" class="wafHost" data-host-id="{{ r.id }}" {% if r.waf==1 %}checked{% endif %} /></td>
-            <td>
-              <span class="scope-dot {% if r.ip_in_scope %}in{% else %}out{% endif %}" title="IP scope: {% if r.ip_in_scope %}IN{% else %}OUT{% endif %}">●</span>
-              <a href="#" data-open-host="{{ r.id }}">{{ r.ip }}</a>
-              {% if r.sensitive %}<span class="sensitive-banner">Sensitive</span>{% endif %}
-            </td>
-            <td>{{ r.hostname }}</td>
-            <td>{{ r.svc_count }}</td>
-            <td>
-              <details>
-                {% set visible_domains = r.domains if show_out == 1 else (r.domains | selectattr('in_scope') | list) %}
-                {% set visible_in_scope = visible_domains | selectattr('in_scope') | list | length %}
-                {% set visible_total = visible_domains | length %}
-                <summary class="muted asset-domain-summary" data-in-scope="{{ visible_in_scope }}" data-total="{{ visible_total }}">show ({{ visible_in_scope }}{% if visible_total > visible_in_scope %} / {{ visible_total }}{% endif %})</summary>
-                {% if visible_domains %}
-                  <ul class="miniList">
-                    {% for d in visible_domains %}
-                    <li class="asset-domain-item" data-in-scope="{{ 1 if d.in_scope else 0 }}">
-                    <span class="scope-dot {% if d.in_scope %}in{% else %}out{% endif %}" title="Domain scope: {% if d.in_scope %}IN{% else %}OUT{% endif %}">●</span>
-                    <code>{{ d.fqdn }}</code>
-                    {% if d.sensitive %}<span class="sensitive-banner">Sensitive</span>{% endif %}
-                  </li>
-                    {% endfor %}
-                  </ul>
-                {% else %}
-                  <span class="muted">none</span>
-                {% endif %}
-              </details>
-            </td>
-            <td>{% if r.id|string in compromised_asset_ids %}<span class="topo-badge compromised">Compromised</span>{% endif %}</td>
-            <td>{{ r.tag or '' }}</td>
-            <td style="padding-left:0px;">
-              <div class="cred-actions">
-                <button class="cred-action-btn topo-btn" data-asset-id="{{ r.id }}" data-topo-node-id="{{ topology_asset_node_ids.get(r.id|string, '') }}" data-asset-ip="{{ r.ip }}" data-asset-hostname="{{ r.hostname or '' }}" title="Add to Topology">+</button>
-                <button class="cred-action-btn del" data-del="{{ r.id }}" title="Delete">&#10005;</button>
-              </div>
-            </td>
-          </tr>
+        {{ asset_row(r) }}
         {% endfor %}
       </tbody>
     </table>
@@ -164,6 +197,8 @@
   {% endif %}
 </div>
 {% endif %}
+{% endif %}
+</div>
 
 <div id="assetDetail" class="asset-detail-panel">
   <div class="asset-detail-header">
@@ -604,20 +639,172 @@ html { scrollbar-gutter: stable; }
       }
     }
 
-    document.querySelectorAll("[data-open-host]").forEach(a => {
-      a.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        openAssetDetail(parseInt(a.getAttribute("data-open-host"), 10));
-      });
-    });
+    const applyRowState = (row, completeCb, inprogressCb) => {
+      if (!row) return;
+      const isComplete = !!(completeCb && completeCb.checked);
+      const isInprogress = !!(inprogressCb && inprogressCb.checked);
+      row.classList.toggle("row-complete", isComplete);
+      row.classList.toggle("row-inprogress", !isComplete && isInprogress);
+      if (inprogressCb) {
+        inprogressCb.disabled = isComplete;
+      }
+    };
 
-    document.querySelectorAll(".asset-row").forEach(row => {
-      row.addEventListener("click", (e) => {
-        if (e.target.closest("input, button, .cred-actions, .asset-domain-summary, [data-open-host]")) return;
-        openAssetDetail(parseInt(row.getAttribute("data-id"), 10));
+    // Binds all asset-row interactions within `root`. Called once at load
+    // (root=document) and again on the swapped-in results node after every
+    // live-search update so bindings survive DOM replacement.
+    function bindAssetRows(root) {
+      root.querySelectorAll("[data-open-host]").forEach(a => {
+        a.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openAssetDetail(parseInt(a.getAttribute("data-open-host"), 10));
+        });
       });
-    });
+
+      root.querySelectorAll(".asset-row").forEach(row => {
+        row.addEventListener("click", (e) => {
+          if (e.target.closest("input, button, .cred-actions, .asset-domain-summary, [data-open-host]")) return;
+          openAssetDetail(parseInt(row.getAttribute("data-id"), 10));
+        });
+      });
+
+      root.querySelectorAll(".completeHost").forEach(cb => {
+        cb.addEventListener("change", async () => {
+          const row = cb.closest("tr");
+          const inprogressCb = row ? row.querySelector(".inprogressHost") : null;
+          const fd = new FormData();
+          fd.append("host_id", cb.getAttribute("data-host-id"));
+          fd.append("complete", cb.checked ? "1" : "0");
+          const res = await postForm("/api/host/complete", fd);
+          if (!res.ok) {
+            cb.checked = !cb.checked;
+            alert(res.data.error || "Failed to update complete status");
+            return;
+          }
+          if (cb.checked && inprogressCb) {
+            inprogressCb.checked = false;
+          }
+          if (row) {
+            row.setAttribute("data-complete", cb.checked ? "1" : "0");
+          }
+          applyRowState(row, cb, inprogressCb);
+          if (cb.checked) {
+            const hideCompletedCb = document.getElementById("hideCompleted");
+            if (hideCompletedCb && hideCompletedCb.checked) {
+              window.location.reload();
+            }
+          }
+        });
+      });
+
+      root.querySelectorAll(".inprogressHost").forEach(cb => {
+        cb.addEventListener("change", async () => {
+          const row = cb.closest("tr");
+          const completeCb = row ? row.querySelector(".completeHost") : null;
+          const fd = new FormData();
+          fd.append("host_id", cb.getAttribute("data-host-id"));
+          fd.append("inprogress", cb.checked ? "1" : "0");
+          const res = await postForm("/api/host/inprogress", fd);
+          if (!res.ok) {
+            cb.checked = !cb.checked;
+            applyRowState(row, completeCb, cb);
+            alert(res.data.error || "Failed to update in-progress status");
+            return;
+          }
+          applyRowState(row, completeCb, cb);
+        });
+      });
+
+      root.querySelectorAll(".wafHost").forEach(cb => {
+        cb.addEventListener("change", async () => {
+          const fd = new FormData();
+          fd.append("host_id", cb.getAttribute("data-host-id"));
+          fd.append("waf", cb.checked ? "1" : "0");
+          const res = await postForm("/api/host/waf", fd);
+          if (!res.ok) {
+            cb.checked = !cb.checked;
+            alert(res.data.error || "Failed to update WAF status");
+          }
+        });
+      });
+
+      root.querySelectorAll("tbody tr").forEach(row => {
+        const completeCb = row.querySelector(".completeHost");
+        const inprogressCb = row.querySelector(".inprogressHost");
+        applyRowState(row, completeCb, inprogressCb);
+      });
+
+      // Row-level topology buttons
+      root.querySelectorAll(".asset-row .topo-btn").forEach(btn => {
+        const topoNodeId = btn.getAttribute("data-topo-node-id");
+        if (topoNodeId) {
+          btn.textContent = "\u2713";
+          btn.title = "Already in topology";
+          btn.disabled = true;
+          btn.classList.add("topo-in");
+          return;
+        }
+        btn.title = "Add to topology";
+        btn.classList.add("topo-topo");
+        btn.addEventListener("click", async () => {
+          const assetId = btn.getAttribute("data-asset-id");
+          const ip = btn.getAttribute("data-asset-ip") || "";
+          const hostname = btn.getAttribute("data-asset-hostname") || "";
+          btn.disabled = true;
+          btn.textContent = "...";
+          try {
+            const r = await fetch("/api/topology/add-node", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ asset_id: assetId, hostname, ip }),
+            });
+            const j = await r.json().catch(() => ({}));
+            if (r.ok) {
+              btn.textContent = "\u2713";
+              btn.title = "Already in topology";
+              btn.classList.remove("topo-topo");
+              btn.classList.add("topo-in");
+              if (j.node && j.node.id) {
+                btn.setAttribute("data-topo-node-id", j.node.id);
+                const row = btn.closest("tr");
+                if (row) row.setAttribute("data-topo-node-id", j.node.id);
+              }
+            } else {
+              alert(j.detail || j.error || "Failed to add to topology");
+              btn.textContent = "+";
+              btn.disabled = false;
+            }
+          } catch (e) {
+            alert("Error: " + e.message);
+            btn.textContent = "+";
+            btn.disabled = false;
+          }
+        });
+      });
+
+      // Row-level delete buttons
+      root.querySelectorAll(".asset-row .cred-action-btn.del").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const hostId = btn.getAttribute("data-del");
+          if (!confirm("Delete this asset and all its services?")) return;
+          const fd = new FormData();
+          fd.append("host_id", hostId);
+          btn.disabled = true;
+          btn.textContent = "...";
+          const res = await postForm("/api/host/delete", fd);
+          if (res.ok) {
+            window.location.reload();
+          } else {
+            alert(res.data.error || "Failed to delete");
+            btn.textContent = "\u2715";
+            btn.disabled = false;
+          }
+        });
+      });
+    }
+
+    bindAssetRows(document);
 
     const btn = document.getElementById("createAssetBtn");
     btn && btn.addEventListener("click", (ev) => {
@@ -661,197 +848,82 @@ html { scrollbar-gutter: stable; }
 
     const assetSearch = document.getElementById("assetSearch");
     if (assetSearch) {
-      const shownEl = document.getElementById("shownCountValue");
-      const totalEl = document.getElementById("totalCountValue");
-      const noMatchEl = document.getElementById("assetNoSearchMatches");
-      const baseShown = shownEl ? parseInt(shownEl.textContent, 10) || 0 : 0;
-      const baseTotal = totalEl ? parseInt(totalEl.textContent, 10) || 0 : 0;
-      const pageRowCount = document.querySelectorAll("tr.asset-row").length;
-
-      const applyAssetSearch = () => {
-        const q = assetSearch.value.trim().toLowerCase();
-        let visible = 0;
-        document.querySelectorAll("tr.asset-row").forEach((row) => {
-          const hay = (
-            (row.getAttribute("data-ip") || "") + " " + (row.getAttribute("data-hostname") || "")
-          ).toLowerCase();
-          const show = !q || hay.indexOf(q) !== -1;
-          row.style.display = show ? "" : "none";
-          if (show) visible++;
-        });
-        document.querySelectorAll(".asset-subnet-group").forEach((group) => {
-          let groupVisible = 0;
-          group.querySelectorAll("tr.asset-row").forEach((row) => {
-            if (row.style.display !== "none") groupVisible++;
-          });
-          const card = group.closest(".card");
-          if (card) card.style.display = groupVisible ? "" : "none";
-          const countSpan = group.querySelector("summary .muted");
-          if (countSpan) countSpan.textContent = `(${groupVisible} asset${groupVisible === 1 ? "" : "s"})`;
-        });
-        if (shownEl) shownEl.textContent = q ? String(visible) : String(baseShown);
-        if (totalEl) totalEl.textContent = q ? String(pageRowCount) : String(baseTotal);
-        if (noMatchEl) noMatchEl.style.display = q && visible === 0 ? "" : "none";
-      };
-
-      assetSearch.value = prefs.search || "";
-      applyAssetSearch();
-      assetSearch.addEventListener("input", () => {
-        const nextPrefs = { ...loadPrefs() };
-        if (assetSearch.value.trim()) {
-          nextPrefs.search = assetSearch.value.trim();
+      assetSearch.value = url.searchParams.get("search") || "";
+      let searchTimer = null;
+      let searchSeq = 0;
+      const commitSearch = async () => {
+        const q = assetSearch.value.trim();
+        const u = new URL(window.location.href);
+        if (q) {
+          u.searchParams.set("search", q);
         } else {
-          delete nextPrefs.search;
+          u.searchParams.delete("search");
         }
-        savePrefs(nextPrefs);
-        applyAssetSearch();
+        u.searchParams.delete("page");
+        const seq = ++searchSeq;
+        try {
+          const r = await fetch(u.toString(), { cache: "no-store" });
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          const html = await r.text();
+          if (seq !== searchSeq) return; // a newer search superseded this one
+          const doc = new DOMParser().parseFromString(html, "text/html");
+          const swap = (id) => {
+            const dst = document.getElementById(id);
+            const src = doc.getElementById(id);
+            if (dst && src) dst.replaceWith(src);
+          };
+          swap("assetStats");
+          swap("assetSearchMeta");
+          swap("assetResults");
+          const shownSrc = doc.getElementById("shownCountValue");
+          const totalSrc = doc.getElementById("totalCountValue");
+          const shownDst = document.getElementById("shownCountValue");
+          const totalDst = document.getElementById("totalCountValue");
+          if (shownSrc && shownDst) shownDst.textContent = shownSrc.textContent;
+          if (totalSrc && totalDst) totalDst.textContent = totalSrc.textContent;
+          const results = document.getElementById("assetResults");
+          if (results) bindAssetRows(results);
+          bindSearchMeta();
+          history.replaceState(null, "", u.toString());
+        } catch (e) {
+          if (seq === searchSeq) {
+            window.location.href = u.toString(); // fetch failed: fall back to full reload
+          }
+        }
+      };
+      // Make the "Clear search" link live too (it sits inside the swapped meta span).
+      const bindSearchMeta = () => {
+        const meta = document.getElementById("assetSearchMeta");
+        if (!meta) return;
+        meta.querySelectorAll("a").forEach(a => {
+          a.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            assetSearch.value = "";
+            commitSearch();
+          });
+        });
+      };
+      assetSearch.addEventListener("input", () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(commitSearch, 300);
       });
+      assetSearch.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          clearTimeout(searchTimer);
+          commitSearch();
+        }
+      });
+      assetSearch.addEventListener("search", () => {
+        clearTimeout(searchTimer);
+        commitSearch();
+      });
+      bindSearchMeta();
     }
 
-    const applyRowState = (row, completeCb, inprogressCb) => {
-      if (!row) return;
-      const isComplete = !!(completeCb && completeCb.checked);
-      const isInprogress = !!(inprogressCb && inprogressCb.checked);
-      row.classList.toggle("row-complete", isComplete);
-      row.classList.toggle("row-inprogress", !isComplete && isInprogress);
-      if (inprogressCb) {
-        inprogressCb.disabled = isComplete;
-      }
-    };
+    // (row state + bindings live in bindAssetRows below, so they re-apply after live-search DOM swaps)
 
-    document.querySelectorAll(".completeHost").forEach(cb => {
-      cb.addEventListener("change", async () => {
-        const row = cb.closest("tr");
-        const inprogressCb = row ? row.querySelector(".inprogressHost") : null;
-        const fd = new FormData();
-        fd.append("host_id", cb.getAttribute("data-host-id"));
-        fd.append("complete", cb.checked ? "1" : "0");
-        const res = await postForm("/api/host/complete", fd);
-        if (!res.ok) {
-          cb.checked = !cb.checked;
-          alert(res.data.error || "Failed to update complete status");
-          return;
-        }
-        if (cb.checked && inprogressCb) {
-          inprogressCb.checked = false;
-        }
-        if (row) {
-          row.setAttribute("data-complete", cb.checked ? "1" : "0");
-        }
-        applyRowState(row, cb, inprogressCb);
-        if (cb.checked) {
-          const hideCompletedCb = document.getElementById("hideCompleted");
-          if (hideCompletedCb && hideCompletedCb.checked) {
-            window.location.reload();
-          }
-        }
-      });
-    });
-
-    document.querySelectorAll(".inprogressHost").forEach(cb => {
-      cb.addEventListener("change", async () => {
-        const row = cb.closest("tr");
-        const completeCb = row ? row.querySelector(".completeHost") : null;
-        const fd = new FormData();
-        fd.append("host_id", cb.getAttribute("data-host-id"));
-        fd.append("inprogress", cb.checked ? "1" : "0");
-        const res = await postForm("/api/host/inprogress", fd);
-        if (!res.ok) {
-          cb.checked = !cb.checked;
-          applyRowState(row, completeCb, cb);
-          alert(res.data.error || "Failed to update in-progress status");
-          return;
-        }
-        applyRowState(row, completeCb, cb);
-      });
-    });
-
-    document.querySelectorAll(".wafHost").forEach(cb => {
-      cb.addEventListener("change", async () => {
-        const fd = new FormData();
-        fd.append("host_id", cb.getAttribute("data-host-id"));
-        fd.append("waf", cb.checked ? "1" : "0");
-        const res = await postForm("/api/host/waf", fd);
-        if (!res.ok) {
-          cb.checked = !cb.checked;
-          alert(res.data.error || "Failed to update WAF status");
-        }
-      });
-    });
-
-    document.querySelectorAll("tbody tr").forEach(row => {
-      const completeCb = row.querySelector(".completeHost");
-      const inprogressCb = row.querySelector(".inprogressHost");
-      applyRowState(row, completeCb, inprogressCb);
-    });
-
-    // Row-level topology buttons
-    document.querySelectorAll(".asset-row .topo-btn").forEach(btn => {
-      const topoNodeId = btn.getAttribute("data-topo-node-id");
-      if (topoNodeId) {
-        btn.textContent = "\u2713";
-        btn.title = "Already in topology";
-        btn.disabled = true;
-        btn.classList.add("topo-in");
-        return;
-      }
-      btn.title = "Add to topology";
-      btn.classList.add("topo-topo");
-      btn.addEventListener("click", async () => {
-        const assetId = btn.getAttribute("data-asset-id");
-        const ip = btn.getAttribute("data-asset-ip") || "";
-        const hostname = btn.getAttribute("data-asset-hostname") || "";
-        btn.disabled = true;
-        btn.textContent = "...";
-        try {
-          const r = await fetch("/api/topology/add-node", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ asset_id: assetId, hostname, ip }),
-          });
-          const j = await r.json().catch(() => ({}));
-          if (r.ok) {
-            btn.textContent = "\u2713";
-            btn.title = "Already in topology";
-            btn.classList.remove("topo-topo");
-            btn.classList.add("topo-in");
-            if (j.node && j.node.id) {
-              btn.setAttribute("data-topo-node-id", j.node.id);
-              const row = btn.closest("tr");
-              if (row) row.setAttribute("data-topo-node-id", j.node.id);
-            }
-          } else {
-            alert(j.detail || j.error || "Failed to add to topology");
-            btn.textContent = "+";
-            btn.disabled = false;
-          }
-        } catch (e) {
-          alert("Error: " + e.message);
-          btn.textContent = "+";
-          btn.disabled = false;
-        }
-      });
-    });
-
-    // Row-level delete buttons
-    document.querySelectorAll(".asset-row .cred-action-btn.del").forEach(btn => {
-      btn.addEventListener("click", async () => {
-        const hostId = btn.getAttribute("data-del");
-        if (!confirm("Delete this asset and all its services?")) return;
-        const fd = new FormData();
-        fd.append("host_id", hostId);
-        btn.disabled = true;
-        btn.textContent = "...";
-        const res = await postForm("/api/host/delete", fd);
-        if (res.ok) {
-          window.location.reload();
-        } else {
-          alert(res.data.error || "Failed to delete");
-          btn.textContent = "\u2715";
-          btn.disabled = false;
-        }
-      });
-    });
+    // (topology + delete button bindings live in bindAssetRows)
 
     try {
       const restoreHostId = sessionStorage.getItem("reconbubble.assets.detailHost");

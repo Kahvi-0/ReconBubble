@@ -114,6 +114,23 @@ th.sort-desc::after { content: " \25BC"; font-size: 10px; color: #4a9eff; }
 .topbar-tools { font-size:12px; line-height:1; padding:5px 10px; border:1px solid #49dcb1; border-radius:0; background:rgba(73,220,177,.10); color:#49dcb1; white-space:nowrap; }
 .topbar-tools:hover { background:rgba(73,220,177,.22); text-decoration:none; }
 .topbar-tools.current { background:rgba(73,220,177,.28); font-weight:700; }
+/* Top bar scope-conflict warning icon (hover reveals the conflict list). */
+.topbar-warn { position:relative; display:inline-flex; align-items:center; }
+.topbar-warn-icon { display:inline-flex; align-items:center; gap:5px; font-size:14px; line-height:1; padding:5px 10px; border:1px solid #eab308; border-radius:0; background:rgba(234,179,8,.12); color:#eab308; white-space:nowrap; text-decoration:none; }
+.topbar-warn-icon:hover { background:rgba(234,179,8,.24); }
+.topbar-warn-count { display:inline-block; min-width:16px; padding:1px 4px; border-radius:8px; background:#eab308; color:#111; font-size:11px; font-weight:700; text-align:center; }
+.topbar-warn-list { position:absolute; top:calc(100% + 8px); right:0; display:none; z-index:1000; min-width:260px; max-width:420px; padding:6px; background:#0f141b; border:1px solid #2a3a4a; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.5); }
+.topbar-warn:hover .topbar-warn-list, .topbar-warn:focus-within .topbar-warn-list { display:block; }
+.topbar-warn-list a { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 8px; border-radius:4px; font-size:12px; color:#e8e8e8; }
+.topbar-warn-list a:hover { background:rgba(234,179,8,.14); }
+.topbar-warn-list a code { color:#ffd166; }
+.topbar-warn-status { font-size:10px; font-weight:700; letter-spacing:.4px; color:#eab308; }
+/* Scope-conflict review card on the scope page. */
+.conflict-card { border-color:#eab308; margin-bottom:16px; }
+.conflict-card h2 { color:#eab308; }
+.conflict-ignored summary { color:#aab; }
+.conflict-focus { animation:conflictFlash 1.2s ease-in-out 2; }
+@keyframes conflictFlash { 0%,100% { background:transparent; } 50% { background:rgba(234,179,8,.28); } }
 .tool-row { padding:12px 0 14px; border-top:1px solid #1e2630; }
 .tool-row:first-of-type { border-top:none; padding-top:0; }
 .tool-row-title { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; font-size:15px; margin:0 0 4px; }

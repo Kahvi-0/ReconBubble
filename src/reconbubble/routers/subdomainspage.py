@@ -44,6 +44,7 @@ from ..models import (
     TimelineDay,
     TimelineEntry,
     WebScreenshot,
+    Technology,
     WebProtocolProbe,
     ServiceApiKey,
     NseResult,
@@ -120,6 +121,7 @@ def build(st: AppState, app) -> APIRouter:
     @router.get("/subdomains", response_class=HTMLResponse)
     def subdomains(request: Request):
         show_out = int(request.query_params.get("show_out", "0"))
+        show_all = int(request.query_params.get("show_all", "0"))
         with st.db() as s:
             ips, subnets, domains, _, domain_all_subs, domain_subs_if_ip, excluded = scope_sets(s)
             s_ips, s_subnets, s_domains, _, s_domain_all_subs, s_domain_subs_if_ip, s_excluded = (
@@ -331,6 +333,84 @@ def build(st: AppState, app) -> APIRouter:
                     if host:
                         url_count_by_host[host] = url_count_by_host.get(host, 0) + 1
 
+            # Tech names per netloc (BBOT TECHNOLOGY rows) for the Tech column.
+            tech_names: dict[str, set[str]] = {}
+            for t in s.execute(select(Technology)).scalars().all():
+                netloc = (t.netloc or "").strip().lower()
+                name = (t.name or "").strip()
+                if not netloc or not name:
+                    continue
+                tech_names.setdefault(netloc, set()).add(name)
+            tech_by_netloc = {k: sorted(v) for k, v in tech_names.items()}
+
+            # Invert the subdomain->IP map so standalone-IP rows can union
+            # the techs of every subdomain resolving to that IP.
+            fqdns_by_ip: dict[str, list[str]] = {}
+            for fqdn_key, ip_list in all_ips_map.items():
+                norm = fqdn_key.strip().lower().rstrip(".")
+                for ip in ip_list:
+                    fqdns_by_ip.setdefault(ip, []).append(norm)
+
+            # Latest screenshot per fqdn (same dedupe rule as
+            # /api/screenshot/latest): newest row with an existing file.
+            shot_dir = st.ws.uploads_dir / "screenshots"
+            latest_shots: dict[str, dict] = {}
+            for r in (
+                s.execute(
+                    select(WebScreenshot).order_by(
+                        WebScreenshot.created_at.desc(),
+                        WebScreenshot.id.desc(),
+                    )
+                )
+                .scalars()
+                .all()
+            ):
+                fq = (r.fqdn or "").strip().lower()
+                if not fq or fq in latest_shots:
+                    continue
+                path = (r.screenshot_path or "").strip()
+                if not path:
+                    continue
+                try:
+                    if not (shot_dir / path).is_file():
+                        continue
+                except Exception:
+                    continue
+                scheme = (r.scheme or "https").strip().lower().rstrip(":")
+                if scheme not in ("http", "https"):
+                    scheme = "https"
+                port = int(r.port or 0)
+                default_port = (scheme == "http" and port == 80) or (
+                    scheme == "https" and port == 443
+                )
+                host_part = f"[{fq}]" if ":" in fq else fq
+                latest_shots[fq] = {
+                    "path": path,
+                    "url": f"{scheme}://{host_part}" + ("" if default_port else f":{port}"),
+                    "port": port,
+                    "scheme": scheme,
+                    "http_status": r.http_status or 0,
+                    "http_title": r.http_title or "",
+                    "created_at": r.created_at.isoformat() if r.created_at else "",
+                }
+
+        # Web Apps view: only subdomains with web-service evidence show
+        # up — an open web port (scan header/script/TLS-cert detection)
+        # or stored URLs from a crawl. Bare subdomain+IP entries stay on
+        # the Assets page until a scan or crawl adds evidence. Standalone
+        # service-host IPs always remain (they only exist with web ports).
+        if show_all != 1:
+            out = [
+                r
+                for r in out
+                if r.get("standalone_host")
+                or r.get("port_chips")
+                or url_count_by_host.get(
+                    _web_url_host_from_domain(r["fqdn"]), 0
+                )
+                > 0
+            ]
+
         # Group by root domain, attaching matched URLs to each subdomain
         grouped = {}
         for r in out:
@@ -394,6 +474,23 @@ def build(st: AppState, app) -> APIRouter:
                     "root_in_scope": root_in_scope,
                 }
 
+        # Attach tech names + latest screenshot to every rendered row
+        # (domain rows, standalone-IP rows, and the synthetic root anchor).
+        def _attach_row_extras(sub: dict) -> None:
+            fqdn_key = (sub.get("fqdn") or "").strip().lower().rstrip(".")
+            if sub.get("standalone_host"):
+                techs: set[str] = set()
+                for sub_fqdn in fqdns_by_ip.get(fqdn_key, []):
+                    techs.update(tech_by_netloc.get(sub_fqdn, ()))
+                sub["techs"] = sorted(techs)
+            else:
+                sub["techs"] = list(tech_by_netloc.get(fqdn_key, ()))
+            sub["shot"] = latest_shots.get(fqdn_key)
+
+        for group in grouped_filtered.values():
+            for sub in group.get("subs", []):
+                _attach_row_extras(sub)
+
         probe_rows = s.execute(select(WebProtocolProbe)).scalars().all()
         probes_by_fqdn_port: dict[tuple[str, int], list[dict]] = {}
         for p in probe_rows:
@@ -444,7 +541,7 @@ def build(st: AppState, app) -> APIRouter:
 
         return st.templates.TemplateResponse(
             "subdomains.html",
-            {"request": request, "grouped": grouped_filtered, "show_out": show_out, "excluded": excluded},
+            {"request": request, "grouped": grouped_filtered, "show_out": show_out, "show_all": show_all, "excluded": excluded},
         )
 
     @router.get("/api/subdomains/{fqdn}/urls")

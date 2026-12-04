@@ -27,6 +27,7 @@ from ..models import (
     GlobalNote,
     ScopeItem,
     ScopeExclusion,
+    ScopeConflictDecision,
     CloudItem,
     ValidUser,
     Credential,
@@ -105,6 +106,7 @@ from ..helpers import (
     _HTTP_CONTENT_TYPE_RE, _HTTP_HEADER_RE, _hostname_as_domain,
     _web_url_host_from_domain, _like_escape, _web_url_host_from_url,
     _smb_user_label, load_scope_exclusions, scope_sets,
+    find_scope_conflicts,
     ip_in_scope, domain_in_scope, host_in_scope,
     email_in_scope, list_host_domains, list_all_host_domains,
     _split_lines, list_subdomain_ips, list_all_subdomain_ips,
@@ -155,6 +157,10 @@ def build(st: AppState, app) -> APIRouter:
                 .scalars()
                 .all()
             )
+            all_conflicts = find_scope_conflicts(s)
+
+        conflicts = [c for c in all_conflicts if c["status"] != "ignored"]
+        ignored_conflicts = [c for c in all_conflicts if c["status"] == "ignored"]
 
         return st.templates.TemplateResponse(
             "scope.html",
@@ -165,6 +171,8 @@ def build(st: AppState, app) -> APIRouter:
                 "email_items": email_items,
                 "scope_error": scope_error,
                 "exclusions": exclusions,
+                "conflicts": conflicts,
+                "ignored_conflicts": ignored_conflicts,
             },
         )
 
@@ -286,6 +294,102 @@ def build(st: AppState, app) -> APIRouter:
             )
             for it in rows:
                 s.delete(it)
+            s.commit()
+        return RedirectResponse(url="/scope", status_code=303)
+
+    # ---- Scope conflict resolution (item both in-scope and excluded) ----
+
+    def _norm_fqdn(v: str) -> str:
+        return (v or "").strip().lower().strip(".")
+
+    def _find_conflict_rows(s, value: str):
+        """Return (in-scope domain ScopeItem, ScopeExclusion) for a value."""
+        item = None
+        for it in s.execute(
+            select(ScopeItem).where(
+                ScopeItem.kind == "domain", ScopeItem.in_scope == 1
+            )
+        ).scalars().all():
+            if _norm_fqdn(it.value) == value:
+                item = it
+                break
+        excl = None
+        for e in s.execute(select(ScopeExclusion)).scalars().all():
+            if _norm_fqdn(e.fqdn) == value:
+                excl = e
+                break
+        return item, excl
+
+    def _set_conflict_decision(s, value: str, status: str):
+        row = s.scalar(
+            select(ScopeConflictDecision).where(ScopeConflictDecision.value == value)
+        )
+        if row:
+            row.status = status
+            row.updated_at = datetime.utcnow()
+        else:
+            s.add(ScopeConflictDecision(value=value, status=status))
+
+    def _clear_conflict_decision(s, value: str):
+        row = s.scalar(
+            select(ScopeConflictDecision).where(ScopeConflictDecision.value == value)
+        )
+        if row:
+            s.delete(row)
+
+    @router.post("/scope/conflict/keep-in")
+    def scope_conflict_keep_in(value: str = Form(...)):
+        v = _norm_fqdn(value)
+        if not v:
+            return RedirectResponse(url="/scope", status_code=303)
+        with st.db() as s:
+            _, excl = _find_conflict_rows(s, v)
+            if excl:
+                s.delete(excl)
+            _clear_conflict_decision(s, v)
+            s.commit()
+        return RedirectResponse(url="/scope", status_code=303)
+
+    @router.post("/scope/conflict/keep-out")
+    def scope_conflict_keep_out(value: str = Form(...)):
+        v = _norm_fqdn(value)
+        if not v:
+            return RedirectResponse(url="/scope", status_code=303)
+        with st.db() as s:
+            item, _ = _find_conflict_rows(s, v)
+            if item:
+                s.delete(item)
+            _clear_conflict_decision(s, v)
+            s.commit()
+        return RedirectResponse(url="/scope", status_code=303)
+
+    @router.post("/scope/conflict/defer")
+    def scope_conflict_defer(value: str = Form(...)):
+        v = _norm_fqdn(value)
+        if not v:
+            return RedirectResponse(url="/scope", status_code=303)
+        with st.db() as s:
+            _set_conflict_decision(s, v, "deferred")
+            s.commit()
+        return RedirectResponse(url="/scope", status_code=303)
+
+    @router.post("/scope/conflict/ignore")
+    def scope_conflict_ignore(value: str = Form(...)):
+        v = _norm_fqdn(value)
+        if not v:
+            return RedirectResponse(url="/scope", status_code=303)
+        with st.db() as s:
+            _set_conflict_decision(s, v, "ignored")
+            s.commit()
+        return RedirectResponse(url="/scope", status_code=303)
+
+    @router.post("/scope/conflict/unignore")
+    def scope_conflict_unignore(value: str = Form(...)):
+        v = _norm_fqdn(value)
+        if not v:
+            return RedirectResponse(url="/scope", status_code=303)
+        with st.db() as s:
+            _clear_conflict_decision(s, v)
             s.commit()
         return RedirectResponse(url="/scope", status_code=303)
 

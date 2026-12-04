@@ -44,6 +44,9 @@
     {% if c.last %}<span class="muted">updated {{ c.last }}</span>{% endif %}
     {% if c.key == "social" %}<button class="btn btn-small" id="hubAddSocialBtn" type="button" style="margin-left:auto;" title="Add an online research / social media entry">+ Social</button>{% endif %}
     {% if c.key == "registrars" %}<button class="btn btn-small" id="hubAddRegistrarBtn" type="button" style="margin-left:auto;" title="Add a new root domain (registrar info)">+ Registrar</button>{% endif %}
+    {% if c.key == "docs" %}<button class="btn btn-small" id="hubAddDocBtn" type="button" style="margin-left:auto;" title="Manually add a document entry (no file)">+ Document</button>{% endif %}
+    {% if c.key == "dns" %}<button class="btn btn-small" id="hubAddDnsBtn" type="button" style="margin-left:auto;" title="Manually record a zone transfer result">+ DNS</button>{% endif %}
+    {% if c.key == "smtp" %}<button class="btn btn-small" id="hubAddSmtpBtn" type="button" style="margin-left:auto;" title="Manually record an SMTP scan result">+ SMTP</button>{% endif %}
   </summary>
   <div class="acc-body">
     {% if c.count %}
@@ -118,7 +121,11 @@
     {% elif c.key == "registrars" %}
     <p class="muted">No data yet — click <b>+ Registrar</b> above, or import a Prowler file via the <a href="/osint/tools">Tools page</a>.</p>
     {% elif c.key == "docs" %}
-    <p class="muted">No data yet — upload a document (or run Prowler on the <a href="/osint/tools">Tools page</a>) and its metadata will be extracted here.</p>
+    <p class="muted">No data yet — click <b>+ Document</b> above to add an entry manually, upload a document on the <a href="/upload">Upload page</a>, or run Prowler on the <a href="/osint/tools">Tools page</a>.</p>
+    {% elif c.key == "dns" %}
+    <p class="muted">No data yet — click <b>+ DNS</b> above to record a zone transfer result manually, or run Prowler on the <a href="/osint/tools">Tools page</a>.</p>
+    {% elif c.key == "smtp" %}
+    <p class="muted">No data yet — click <b>+ SMTP</b> above to record an SMTP scan result manually, or run Prowler on the <a href="/osint/tools">Tools page</a>.</p>
     {% else %}
     <p class="muted">No data yet — run Prowler on the <a href="/osint/tools">Tools page</a> to populate this section.</p>
     {% endif %}
@@ -460,6 +467,121 @@ document.getElementById("hubAccCollapseAll").addEventListener("click", () => {
     });
   }
 
+  // --- Manual add forms (document / dns / smtp) --------------------------------
+  function hubWireAddForm(formId, msgId, url, cancelId) {
+    const form = document.getElementById(formId);
+    const msg = document.getElementById(msgId);
+    const cancel = document.getElementById(cancelId);
+    if (cancel) cancel.addEventListener("click", () => {
+      if (window.ReconSidebar) window.ReconSidebar.hide();
+    });
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      msg.textContent = "Adding…";
+      try {
+        const r = await fetch(url, { method: "POST", body: new FormData(form) });
+        let data = null;
+        try { data = await r.json(); } catch (_) {}
+        if (r.ok && (!data || data.ok !== false)) {
+          window.location.reload();
+          return;
+        }
+        const err = (data && data.error) || "";
+        msg.textContent = "Add failed" + (err ? " — " + err : " (" + r.status + ")");
+      } catch (err2) {
+        msg.textContent = "Add failed";
+      }
+    });
+  }
+
+  function openDocAdd() {
+    titleEl.textContent = "Add document entry";
+    bodyEl.innerHTML = `
+      <div class="card">
+        <h2>New document entry</h2>
+        <p class="muted" style="margin-top:0;">Record a document by hand (metadata only, no file). To attach a real file, upload it on the <a href="/upload">Upload page</a>, or run Prowler on the <a href="/osint/tools">Tools page</a>.</p>
+        <form id="hubDocAddForm">
+          <label>Title</label>
+          <input name="title" required placeholder="e.g. org-chart.pdf" />
+          <label>MIME type (optional)</label>
+          <input name="mime" placeholder="application/pdf" />
+          <label>Notes (optional)</label>
+          <textarea name="notes" rows="4" placeholder="Where it came from, findings…"></textarea>
+          <div style="display:flex; gap:8px; margin-top:10px;">
+            <button class="btn" type="submit">Add entry</button>
+            <button class="btn" type="button" id="hubDocAddCancelBtn">Cancel</button>
+          </div>
+          <div id="hubDocAddMsg" class="muted" style="margin-top:8px;"></div>
+        </form>
+      </div>`;
+    openSidebarShell();
+    hubWireAddForm("hubDocAddForm", "hubDocAddMsg", "/api/doc/create", "hubDocAddCancelBtn");
+  }
+
+  function openDnsAdd() {
+    titleEl.textContent = "Add DNS zone transfer result";
+    bodyEl.innerHTML = `
+      <div class="card">
+        <h2>New zone transfer result</h2>
+        <p class="muted" style="margin-top:0;">Record an AXFR / zone transfer attempt by hand. One row per domain + nameserver — adding an existing pair updates its status.</p>
+        <form id="hubDnsAddForm">
+          <label>Domain</label>
+          <input name="domain" required placeholder="example.com" />
+          <label>Nameserver</label>
+          <input name="nameserver" placeholder="ns1.example.com" />
+          <label>Status</label>
+          <input name="status" list="hubDnsStatusList" placeholder="e.g. SUCCESS" />
+          <datalist id="hubDnsStatusList">
+            <option value="SUCCESS"></option>
+            <option value="PROHIBITED"></option>
+            <option value="REFUSED"></option>
+            <option value="NOT AUTHORIZED"></option>
+            <option value="ERROR"></option>
+          </datalist>
+          <div style="display:flex; gap:8px; margin-top:10px;">
+            <button class="btn" type="submit">Add entry</button>
+            <button class="btn" type="button" id="hubDnsAddCancelBtn">Cancel</button>
+          </div>
+          <div id="hubDnsAddMsg" class="muted" style="margin-top:8px;"></div>
+        </form>
+      </div>`;
+    openSidebarShell();
+    hubWireAddForm("hubDnsAddForm", "hubDnsAddMsg", "/api/dns/create", "hubDnsAddCancelBtn");
+  }
+
+  function openSmtpAdd() {
+    titleEl.textContent = "Add SMTP scan result";
+    bodyEl.innerHTML = `
+      <div class="card">
+        <h2>New SMTP scan result</h2>
+        <p class="muted" style="margin-top:0;">Record an SMTP VRFY / EXPN / RCPT result by hand. One row per MX host — adding an existing host updates its values.</p>
+        <form id="hubSmtpAddForm">
+          <label>MX host</label>
+          <input name="mx_host" required placeholder="mail.example.com" />
+          <label>VRFY</label>
+          <input name="vrfy" list="hubSmtpStatusList" placeholder="e.g. SUCCESS" />
+          <label>EXPN</label>
+          <input name="expn" list="hubSmtpStatusList" placeholder="e.g. PROHIBITED" />
+          <label>RCPT</label>
+          <input name="rcpt" list="hubSmtpStatusList" placeholder="e.g. SUCCESS" />
+          <datalist id="hubSmtpStatusList">
+            <option value="SUCCESS"></option>
+            <option value="PROHIBITED"></option>
+            <option value="NOT FOUND"></option>
+            <option value="USER UNKNOWN"></option>
+            <option value="ERROR"></option>
+          </datalist>
+          <div style="display:flex; gap:8px; margin-top:10px;">
+            <button class="btn" type="submit">Add entry</button>
+            <button class="btn" type="button" id="hubSmtpAddCancelBtn">Cancel</button>
+          </div>
+          <div id="hubSmtpAddMsg" class="muted" style="margin-top:8px;"></div>
+        </form>
+      </div>`;
+    openSidebarShell();
+    hubWireAddForm("hubSmtpAddForm", "hubSmtpAddMsg", "/api/smtp/create", "hubSmtpAddCancelBtn");
+  }
+
   // --- DNS --------------------------------------------------------------------
   function statusPill(v) {
     const t = v || "—";
@@ -657,6 +779,24 @@ document.getElementById("hubAccCollapseAll").addEventListener("click", () => {
     e.preventDefault();
     e.stopPropagation();
     if (window.ReconSidebar) window.ReconSidebar.openRegistrarCreate();
+  });
+  const addDocBtn = document.getElementById("hubAddDocBtn");
+  if (addDocBtn) addDocBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openDocAdd();
+  });
+  const addDnsBtn = document.getElementById("hubAddDnsBtn");
+  if (addDnsBtn) addDnsBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openDnsAdd();
+  });
+  const addSmtpBtn = document.getElementById("hubAddSmtpBtn");
+  if (addSmtpBtn) addSmtpBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openSmtpAdd();
   });
 
   // --- Social thumbnail gallery (mirrors /social) ------------------------------

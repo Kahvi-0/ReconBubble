@@ -123,6 +123,7 @@ def build(st: AppState, app) -> APIRouter:
         hide_completed = int(request.query_params.get("hide_completed", "0"))
         hide_zero_services = int(request.query_params.get("hide_zero_services", "0"))
         tag_filter = request.query_params.get("tag_filter", "").strip().lower()
+        search_q = request.query_params.get("search", "").strip()
         row_limit_raw = (request.query_params.get("row_limit", "0") or "0").strip()
         try:
             row_limit = max(0, int(row_limit_raw))
@@ -259,16 +260,41 @@ def build(st: AppState, app) -> APIRouter:
                 for d in filtered_data
                 if str(d.get("tag") or "").strip().lower() == tag_filter
             ]
+        # Server-side search: matches IP, hostname, and associated
+        # subdomains (case-insensitive) across ALL assets, not just the
+        # currently rendered page. Results are shown as a single table.
+        search_active = bool(search_q)
+        if search_active:
+            needle = search_q.lower()
+            filtered_data = [
+                d
+                for d in filtered_data
+                if (
+                    needle in str(d.get("ip") or "").lower()
+                    or needle in str(d.get("hostname") or "").lower()
+                    or any(
+                        needle in str(dom.get("fqdn") or "").lower()
+                        for dom in d.get("domains") or []
+                    )
+                )
+            ]
         filtered_total = len(filtered_data)
-        if row_limit == 0:
-            page_count = max(1, (filtered_total + page_size - 1) // page_size)
-            page = min(page, page_count)
-            offset = (page - 1) * page_size
-            page_rows = filtered_data[offset : offset + page_size]
-        else:
+        if search_active:
             page_count = 1
             page = 1
-            page_rows = filtered_data[:row_limit]
+            search_rows = list(filtered_data)
+            page_rows = []
+        else:
+            search_rows = []
+            if row_limit == 0:
+                page_count = max(1, (filtered_total + page_size - 1) // page_size)
+                page = min(page, page_count)
+                offset = (page - 1) * page_size
+                page_rows = filtered_data[offset : offset + page_size]
+            else:
+                page_count = 1
+                page = 1
+                page_rows = filtered_data[:row_limit]
 
         sorted_subnets = sorted(subnets, key=subnet_sort_key)
         subnet_stats: dict[str, int] = {str(net): 0 for net in sorted_subnets}
@@ -343,7 +369,10 @@ def build(st: AppState, app) -> APIRouter:
         ):
             subnet_stats_list.append({"subnet": k, "count": inferred_stats[k]})
 
-        shown_count = sum(len(v) for v in grouped_ordered.values())
+        if search_active:
+            shown_count = len(search_rows)
+        else:
+            shown_count = sum(len(v) for v in grouped_ordered.values())
 
         def page_url(p: int) -> str:
             params = [
@@ -356,6 +385,14 @@ def build(st: AppState, app) -> APIRouter:
                 params.append(("page", str(p)))
             return ("?" + urlencode(params)) if params else ""
 
+        def clear_search_url() -> str:
+            params = [
+                (k, v)
+                for k, v in parse_qsl(request.url.query, keep_blank_values=True)
+                if k not in ("page", "search")
+            ]
+            return ("?" + urlencode(params)) if params else ""
+
         return st.templates.TemplateResponse(
             "assets.html",
             {
@@ -365,6 +402,10 @@ def build(st: AppState, app) -> APIRouter:
                 "hide_completed": hide_completed,
                 "hide_zero_services": hide_zero_services,
                 "tag_filter": tag_filter,
+                "search_q": search_q,
+                "search_active": search_active,
+                "search_rows": search_rows,
+                "clear_search_url": clear_search_url,
                 "available_tags": available_tags,
                 "row_limit": row_limit,
                 "shown_count": shown_count,

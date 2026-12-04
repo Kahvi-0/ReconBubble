@@ -63,6 +63,46 @@
   </div>
 </div>
 
+<div class="card" id="bbotCard" style="margin-bottom:20px;">
+  <h2>BBOT</h2>
+  <p class="muted">
+    Broad OSINT sweep: subdomain/DNS enumeration, cloud assets, web URLs,
+    emails, users, technologies, DNS records and web screenshots. Results
+    are ingested into the <a href="/subdomains">Web Apps</a>,
+    <a href="/assets">Assets</a>, <a href="/cloud">Cloud</a> and
+    <a href="/users">Users</a> pages. By default it runs the presets
+    subdomain-enum, cloud-enum, code-enum, email-enum and spider &mdash;
+    edit or clear the preset line to change the sweep. Accepts multiple
+    targets (1-20) per run &mdash; separated by spaces or commas. Runs
+    headless &mdash; it takes a while.
+  </p>
+  <div id="bbotInstall" class="hidden" style="color:#b58900; margin-bottom:10px;"></div>
+  <div id="bbotForm">
+    <label for="bbotTarget" class="muted" style="font-size:11px; display:block; margin-bottom:4px;">Target domain(s) &mdash; 1 to 20, space or comma separated</label>
+    <input type="text" id="bbotTarget" spellcheck="false" autocomplete="off" placeholder="example.com or example.com example.org" style="width:100%; box-sizing:border-box; font-family:monospace; font-size:12px;" />
+    <label class="muted" for="bbotPreset" style="font-size:11px; display:block; margin:10px 0 4px;">Presets &mdash; named bbot profiles, space separated (applied in order). Pre-filled with the standard OSINT sweep; leave blank for the default module set.</label>
+    <input type="text" id="bbotPreset" list="bbotPresets" spellcheck="false" autocomplete="off" value="subdomain-enum cloud-enum code-enum email-enum spider" style="width:100%; box-sizing:border-box; font-family:monospace; font-size:12px;" />
+    <datalist id="bbotPresets">
+      <option value="subdomain-enum"></option>
+      <option value="cloud-enum"></option>
+      <option value="code-enum"></option>
+      <option value="email-enum"></option>
+      <option value="spider"></option>
+      <option value="kitchen-sink"></option>
+      <option value="tech-detect"></option>
+      <option value="fast"></option>
+      <option value="web"></option>
+      <option value="web-screenshots"></option>
+    </datalist>
+    <label class="muted" for="bbotModules" style="font-size:11px; display:block; margin:10px 0 4px;">Extra modules &mdash; comma or space separated (added on top of the preset/default set). Leave blank for none.</label>
+    <input type="text" id="bbotModules" spellcheck="false" autocomplete="off" placeholder="(optional)" style="width:100%; box-sizing:border-box; font-family:monospace; font-size:12px;" />
+    <div style="display:flex; gap:16px; flex-wrap:wrap; margin-top:10px; align-items:flex-end;">
+      <button class="btn" id="btnBbotGo">Run BBOT</button>
+    </div>
+    <p id="bbotError" style="color:#ff6666; margin-top:8px; display:none;"></p>
+  </div>
+</div>
+
 <script>
   // Handle bfcache: reload when page restored from browser back/forward cache
   window.addEventListener("pageshow", (ev) => {
@@ -79,6 +119,12 @@
   const prowlerDelay = document.getElementById("prowlerDelay");
   const btnProwlerGo = document.getElementById("btnProwlerGo");
   const prowlerError = document.getElementById("prowlerError");
+  const bbotTarget = document.getElementById("bbotTarget");
+  const bbotPreset = document.getElementById("bbotPreset");
+  const bbotModules = document.getElementById("bbotModules");
+  const btnBbotGo = document.getElementById("btnBbotGo");
+  const bbotError = document.getElementById("bbotError");
+  const bbotInstall = document.getElementById("bbotInstall");
   const prowlerInstall = document.getElementById("prowlerInstall");
   const toolProgress = document.getElementById("toolProgress");
   const toolProgressBar = document.getElementById("toolProgressBar");
@@ -86,6 +132,7 @@
   const toolResult = document.getElementById("toolResult");
 
   let prowlerAvailable = false;
+  let bbotAvailable = false;
   let toolPollTimer = null;
   let toolPollInFlight = false;
   let toolRestoreInFlight = false;
@@ -127,11 +174,45 @@
     }
   };
 
+  const setBbotAvailability = (spec) => {
+    bbotAvailable = !!spec.available;
+    if (bbotAvailable) {
+      bbotInstall.classList.add("hidden");
+      bbotInstall.textContent = "";
+    } else {
+      bbotInstall.innerHTML = installHint(spec);
+      bbotInstall.classList.remove("hidden");
+    }
+    setBbotBusy("idle");
+  };
+
+  const setBbotBusy = (state) => {
+    if (state === "running" || state === "queued") {
+      btnBbotGo.disabled = !bbotAvailable;
+      btnBbotGo.textContent = `⏳ BBOT ${state}…`;
+      btnBbotGo.title =
+        state === "running"
+          ? "In progress — you can still queue more runs."
+          : "Waiting in the run queue.";
+    } else {
+      btnBbotGo.textContent = "Run BBOT";
+      btnBbotGo.title = "";
+      btnBbotGo.disabled = !bbotAvailable;
+    }
+  };
+
   const showResult = (job) => {
     let html = `<b>Done</b> — ${job.added} new item(s) ingested, ${job.skipped} already known (of ${job.found} found).`;
-    html += `<p class="muted">Results are in the <a href="/subdomains">Web Apps</a>, <a href="/users">Users</a> and the <a href="/osint/hub">OSINT hub</a> pages.</p>`;
-    if (job.artifact_id) {
-      html += `<p class="muted"><a href="/api/artifacts/${job.artifact_id}" target="_blank" rel="noopener">View results.json</a></p>`;
+    if (job.tool === "bbot") {
+      html += `<p class="muted">Results are in the <a href="/subdomains">Web Apps</a>, <a href="/assets">Assets</a>, <a href="/cloud">Cloud</a> and <a href="/users">Users</a> pages.</p>`;
+      if (job.artifact_id) {
+        html += `<p class="muted"><a href="/api/artifacts/${job.artifact_id}" target="_blank" rel="noopener">View output.json</a></p>`;
+      }
+    } else {
+      html += `<p class="muted">Results are in the <a href="/subdomains">Web Apps</a>, <a href="/users">Users</a> and the <a href="/osint/hub">OSINT hub</a> pages.</p>`;
+      if (job.artifact_id) {
+        html += `<p class="muted"><a href="/api/artifacts/${job.artifact_id}" target="_blank" rel="noopener">View results.json</a></p>`;
+      }
     }
     toolResult.innerHTML = html;
     toolResult.classList.remove("hidden");
@@ -156,7 +237,7 @@
     } else if (job.status === "completed") {
       toolProgressBar.style.width = "100%";
       toolProgressText.textContent = (job.current_label || "Done.") + keySuffix;
-      if (job.tool === "prowler") showResult(job);
+      if (job.tool === "prowler" || job.tool === "bbot") showResult(job);
       setTimeout(() => toolProgress.classList.add("hidden"), 15000);
     } else if (job.status === "failed") {
       toolProgressBar.style.width = "100%";
@@ -166,6 +247,8 @@
     }
     if (job.tool === "prowler") {
       setProwlerBusy(job.status === "running" ? "running" : job.status === "pending" ? "queued" : "idle");
+    } else if (job.tool === "bbot") {
+      setBbotBusy(job.status === "running" ? "running" : job.status === "pending" ? "queued" : "idle");
     }
   };
 
@@ -218,7 +301,7 @@
       if (data.active_job) {
         updateProgressFromJob(data.active_job, data.queued_count || 0);
         toolPollTimer = setTimeout(() => pollQueue(), 1500);
-      } else if (data.last_job && data.last_job.tool === "prowler") {
+      } else if (data.last_job && (data.last_job.tool === "prowler" || data.last_job.tool === "bbot")) {
         updateProgressFromJob(data.last_job);
       }
     } catch {
@@ -263,13 +346,49 @@
     }
   });
 
+  btnBbotGo.addEventListener("click", async () => {
+    const target = bbotTarget.value.trim();
+    if (!target) {
+      bbotError.textContent = "Enter at least one target domain.";
+      bbotError.style.display = "";
+      return;
+    }
+    bbotError.style.display = "none";
+    btnBbotGo.disabled = true;
+    const body = { tool: "bbot", target };
+    body.options = {
+      preset: bbotPreset.value.trim(),
+      modules: bbotModules.value
+        .replace(/,/g, " ")
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    };
+    try {
+      const resp = await fetch("/api/tools/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await resp.json();
+      if (!data.ok || !data.job) throw new Error(data.error || "Could not start BBOT");
+      startJobPolling(data.job);
+    } catch (e) {
+      bbotError.textContent = e.message;
+      bbotError.style.display = "";
+      setBbotBusy("idle");
+    }
+  });
+
   const loadTools = async () => {
     try {
       const resp = await fetch("/api/tools", { cache: "no-store" });
       const data = await resp.json();
       if (!data.ok) return;
-      const spec = (data.tools || []).find((t) => t.name === "prowler");
-      if (spec) setProwlerAvailability(spec);
+      const pSpec = (data.tools || []).find((t) => t.name === "prowler");
+      if (pSpec) setProwlerAvailability(pSpec);
+      const bSpec = (data.tools || []).find((t) => t.name === "bbot");
+      if (bSpec) setBbotAvailability(bSpec);
     } catch {
       // best-effort
     }

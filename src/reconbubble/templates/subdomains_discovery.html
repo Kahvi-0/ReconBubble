@@ -311,6 +311,7 @@
   let toolPollInFlight = false;
   let toolRestoreInFlight = false;
   let activeToolName = null;
+  let activeToolPreset = null;
   let discoveryTools = [];
   let discoverySubs = [];
   let discoveryFilter = "in";
@@ -404,6 +405,25 @@
       });
       toolButtonsWrap.appendChild(btn);
     }
+    // Dedicated bbot button: always runs with the subdomain-enum preset.
+    // bbot's category is "osint", so it is not part of the loop above.
+    const bbot = toolsData.tools.find((t) => t.name === "bbot");
+    if (bbot) {
+      const btn = document.createElement("button");
+      btn.className = "btn";
+      btn.id = "btn-tool-bbot";
+      const label = `${bbot.label} (subdomain-enum)`;
+      btn.textContent = bbot.available ? label : `${label} (not installed)`;
+      if (!bbot.available) {
+        btn.disabled = true;
+        btn.classList.add("btn--disabled");
+        btn.title = installHint(bbot);
+      } else {
+        btn.title = "Runs bbot with the -p subdomain-enum preset";
+      }
+      btn.addEventListener("click", () => openToolTargetModal(bbot));
+      toolButtonsWrap.appendChild(btn);
+    }
   };
 
   const loadToolStatus = async () => {
@@ -477,6 +497,7 @@
   const openToolTargetModal = (t) => {
     if (!t || !t.available) return;
     activeToolName = t.name;
+    activeToolPreset = t.name === "bbot" ? "subdomain-enum" : null;
     document.getElementById("toolTargetToolName").textContent = t.label;
     document.getElementById("toolTargetToolName2").textContent = t.label;
     toolTargetError.style.display = "none";
@@ -954,6 +975,7 @@
     toolTargetError.style.display = "none";
     try {
       const body = { tool: activeToolName, target };
+      if (activeToolPreset) body.options = { preset: activeToolPreset };
       if (toolWordlistWrap.style.display !== "none") {
         const wl = toolWordlistInput.value.trim();
         if (wl) body.wordlist = wl;

@@ -359,23 +359,18 @@ def build(st: AppState, app) -> APIRouter:
                             "Note: Nmap XML parsed OK but contained 0 <host> entries - the scan "
                             "likely found nothing (target unreachable / no open ports). No data imported."
                         ]
-                elif kind == "bbot":
-                    added = res.get("subdomains", 0) + res.get("hosts", 0)
-                    details = {
-                        "subdomains": res.get("subdomains", 0),
-                        "hosts": res.get("hosts", 0),
-                        "services": res.get("services", 0),
-                        "urls": res.get("urls", 0),
-                        "notes": res.get("notes", 0),
-                    }
-                elif kind == "bbot_cloud":
-                    added = res.get("subdomains", 0) + res.get("hosts", 0)
-                    details = {
-                        "subdomains": res.get("subdomains", 0),
-                        "hosts": res.get("hosts", 0),
-                        "cloud_items": res.get("cloud_items", 0),
-                        "notes": res.get("notes", 0),
-                    }
+                elif kind in ("bbot", "bbot_cloud"):
+                    bbot_keys = [
+                        "subdomains", "hosts", "services", "urls", "emails",
+                        "users", "social", "cloud_items", "buckets",
+                        "findings", "notes", "technologies",
+                        "web_parameters", "dns_records", "repositories",
+                        "ip_ranges", "screenshots",
+                    ]
+                    details = {k: res.get(k, 0) for k in bbot_keys}
+                    added = sum(details.values())
+                    if res.get("conflicts"):
+                        details["conflicts"] = res["conflicts"]
                 elif kind == "mixed_hashes":
                     counts = res.get("counts", {}) or {}
                     added = sum(

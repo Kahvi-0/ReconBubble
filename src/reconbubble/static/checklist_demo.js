@@ -28,6 +28,7 @@
       note: n.note || '',
       commands: Array.isArray(n.commands) ? n.commands : [],
       sources: Array.isArray(n.sources) ? n.sources : [],
+      button_labels: n.button_labels && typeof n.button_labels === 'object' ? n.button_labels : {},
     }));
     const branches = (c.map.vuln_branches || []).map((b, i) => ({
       id: b.id || `branch_${i}`,
@@ -36,6 +37,7 @@
       title: b.title || b.label || b.id || `Branch ${i}`,
       text: b.text || '',
       note: b.note || '',
+      show_exploit: b.show_exploit,
       commands: Array.isArray(b.commands) ? b.commands : [],
       sources: Array.isArray(b.sources) ? b.sources : [],
     }));
@@ -121,8 +123,20 @@
     if (!note && !commands.length && !sources.length) return null;
     const wrap = el('div', 'demo-howto');
     wrap.appendChild(el('div', 'demo-howto-label', 'How to check'));
-    if (note) wrap.appendChild(el('div', 'demo-howto-note', note));
+    if (note) {
+      const nb = el('div', 'demo-howto-note md-body');
+      if (window.mdToHtml) {
+        nb.innerHTML = window.mdToHtml(note);
+      } else {
+        // md_render.js missing (stale cache): plain text is safe by construction.
+        nb.textContent = note;
+      }
+      wrap.appendChild(nb);
+    }
     if (commands.length) {
+      // Legacy fallback: pre-migration rows carried commands as a list. The
+      // _migrated_md load-time fold moves them into the note, so this only
+      // renders for rows saved with commands after the migration.
       const cmds = el('div', 'demo-commands');
       for (const cmd of commands) cmds.appendChild(el('div', 'demo-command', cmd));
       wrap.appendChild(cmds);
@@ -271,7 +285,13 @@
   function makeBranchCard(ch, b, ctx) {
     const { card, head } = makeCard(b.title);
 
-    if (b.parent_id === 'sccm_unauth') {
+    // Exploitable checkbox: sccm_unauth children keep the legacy default
+    // (shown unless explicitly disabled); every other branch shows it only
+    // when its show_exploit flag is set in the map editor.
+    const showExploit = b.parent_id === 'sccm_unauth'
+      ? b.show_exploit !== 0 && b.show_exploit !== false
+      : b.show_exploit === 1 || b.show_exploit === true;
+    if (showExploit) {
       const exploitKey = `${b.id}_exploitable`;
       if (state.status[exploitKey]) head.appendChild(pwnedBadge(true));
       card.appendChild(exploitCheckboxRow(exploitKey, 'Exploitable'));
@@ -387,9 +407,14 @@
     if (howto) detail.appendChild(howto);
 
     const btns = el('div', 'demo-vuln-btns');
-    btns.appendChild(vulnButton('Unchecked', 'unchecked', ch, n));
-    btns.appendChild(vulnButton('Vulnerable', 'vuln', ch, n));
-    btns.appendChild(vulnButton('Not Vulnerable', 'notvuln', ch, n));
+    // Per-box labels (set in the editor per parent box) win over the
+    // map-level labels, which win over the built-in defaults.
+    const mbl = (ch.map.button_labels && typeof ch.map.button_labels === 'object') ? ch.map.button_labels : {};
+    const nbl = (n.button_labels && typeof n.button_labels === 'object') ? n.button_labels : {};
+    const bl = { ...mbl, ...nbl };
+    btns.appendChild(vulnButton(bl.unchecked || 'Unchecked', 'unchecked', ch, n));
+    btns.appendChild(vulnButton(bl.vuln || 'Vulnerable', 'vuln', ch, n));
+    btns.appendChild(vulnButton(bl.not_vuln || 'Not Vulnerable', 'notvuln', ch, n));
     detail.appendChild(btns);
 
     if (vs === 'vuln') {

@@ -85,7 +85,9 @@ from ..tools import (
     _CERO_DEFAULT_PORTS,
     keys_for_tool,
     parse_tool_config,
+    remove_bbot_secrets,
     service_key_registry,
+    sync_bbot_secrets,
     tool_config_preview,
     tool_version,
     validate_target,
@@ -133,6 +135,28 @@ def build(st: AppState, app) -> APIRouter:
     def _tool_keys_for(tool: str) -> dict:
         """Stored service keys mapped to one tool's {source: {field: value}}."""
         return keys_for_tool(tool, _service_keys())
+
+    def _bbot_key_modules() -> set:
+        """bbot module names currently covered by a stored service key."""
+        return {
+            name
+            for name, fields in _tool_keys_for("bbot").items()
+            if str((fields or {}).get("api_key") or "").strip()
+        }
+
+    def _sync_bbot_secrets(removed: set | None = None) -> None:
+        """Mirror the stored bbot keys into bbot's native secrets file,
+        dropping entries for modules no longer covered by any stored key.
+        Never fails a key mutation."""
+        try:
+            covered = _bbot_key_modules()
+            if covered:
+                sync_bbot_secrets(_tool_keys_for("bbot"))
+            stale = (removed or set()) - covered
+            if stale:
+                remove_bbot_secrets(sorted(stale))
+        except Exception:
+            pass
 
     def _mask_key(value: str) -> str:
         if not value:
@@ -195,11 +219,13 @@ def build(st: AppState, app) -> APIRouter:
             else:
                 s.add(ServiceApiKey(service=service, field=field, value=value))
             s.commit()
+        _sync_bbot_secrets()
         return {"ok": True}
 
     @router.delete("/api/services/keys/{service}")
     def api_service_keys_delete(service: str):
         # No catalog check: stored services not in the current catalog stay deletable.
+        before = _bbot_key_modules()
         with st.SessionLocal() as s:
             n = (
                 s.query(ServiceApiKey)
@@ -207,6 +233,7 @@ def build(st: AppState, app) -> APIRouter:
                 .delete()
             )
             s.commit()
+        _sync_bbot_secrets(removed=before)
         return {"ok": True, "deleted": n}
 
     @router.post("/api/services/keys/import")
@@ -237,6 +264,7 @@ def build(st: AppState, app) -> APIRouter:
                         s.add(ServiceApiKey(service=service, field=field, value=value))
                     saved += 1
             s.commit()
+        _sync_bbot_secrets()
         return {
             "ok": True,
             "tool": parsed["tool"],
@@ -248,7 +276,7 @@ def build(st: AppState, app) -> APIRouter:
     @router.get("/api/services/keys/config-preview")
     def api_service_keys_config_preview():
         configs = {}
-        for tool in ("theharvester", "subfinder"):
+        for tool in ("theharvester", "subfinder", "bbot"):
             spec = app.state.tools_registry[tool]
             configs[tool] = tool_config_preview(spec, _tool_keys_for(tool))
         return {"ok": True, "configs": configs}
